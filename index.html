@@ -5,13 +5,131 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Happy Bingo</title>
   <style>
-    body { font-family: sans-serif; text-align: center; padding: 24px; background: #111; color: #fff; }
-    button { padding: 12px 20px; font-size: 16px; border-radius: 8px; border: 0; cursor: pointer; }
+    body { font-family: sans-serif; text-align: center; padding: 16px; background: #111; color: #fff; margin: 0; }
+    h1 { margin: 8px 0 4px; }
+    .controls { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 12px 0; }
+    button { padding: 10px 16px; font-size: 15px; border-radius: 8px; border: 0; cursor: pointer; background: #22c55e; color: #111; font-weight: bold; }
+    button.secondary { background: #334155; color: #fff; }
+    .caller { font-size: 20px; margin: 10px 0; color: #facc15; }
+    .board { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; max-width: 360px; margin: 0 auto; }
+    .header-cell { background: #1e293b; color: #38bdf8; font-weight: bold; padding: 8px 0; border-radius: 6px; }
+    .cell { background: #1f2937; padding: 14px 0; border-radius: 8px; font-size: 18px; font-weight: bold; cursor: pointer; user-select: none; }
+    .cell.marked { background: #16a34a; color: #fff; }
+    .status { margin-top: 14px; font-size: 18px; color: #4ade80; min-height: 24px; }
   </style>
 </head>
 <body>
   <h1>Happy Bingo</h1>
-  <p>ሚኒ-አፑ በተሳካ ሁኔታ ተከፍቷል።</p>
-  <button onclick="alert('Bingo started!')">ጨዋታ ጀምር</button>
+  <div class="caller" id="caller">ቁጥር አልተጠራም</div>
+
+  <div class="controls">
+    <button onclick="callNumber()">ቁጥር ጥራ</button>
+    <button class="secondary" onclick="createBoard()">አዲስ ካርድ</button>
+  </div>
+
+  <div class="board" id="board"></div>
+  <div class="status" id="status"></div>
+
+  <script>
+    const ranges = [
+      [1, 15],   // B
+      [16, 30],  // I
+      [31, 45],  // N
+      [46, 60],  // G
+      [61, 75]   // O
+    ];
+    const letters = ['B', 'I', 'N', 'G', 'O'];
+    let card = [];
+    let called = new Set();
+
+    function shuffle(arr) {
+      const a = [...arr];
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    }
+
+    function createBoard() {
+      called.clear();
+      document.getElementById('caller').textContent = 'ቁጥር አልተጠራም';
+      document.getElementById('status').textContent = '';
+
+      const cols = ranges.map(([min, max]) => {
+        const nums = [];
+        for (let n = min; n <= max; n++) nums.push(n);
+        return shuffle(nums).slice(0, 5);
+      });
+
+      card = [];
+      for (let r = 0; r < 5; r++) {
+        const row = [];
+        for (let c = 0; c < 5; c++) {
+          if (r === 2 && c === 2) {
+            row.push({ value: 'FREE', marked: true });
+          } else {
+            row.push({ value: cols[c][r], marked: false });
+          }
+        }
+        card.push(row);
+      }
+      renderBoard();
+    }
+
+    function renderBoard() {
+      const board = document.getElementById('board');
+      board.innerHTML = '';
+
+      letters.forEach(l => {
+        const h = document.createElement('div');
+        h.className = 'header-cell';
+        h.textContent = l;
+        board.appendChild(h);
+      });
+
+      card.forEach((row, r) => {
+        row.forEach((cell, c) => {
+          const el = document.createElement('div');
+          el.className = 'cell' + (cell.marked ? ' marked' : '');
+          el.textContent = cell.value;
+          el.onclick = () => {
+            if (r === 2 && c === 2) return;
+            cell.marked = !cell.marked;
+            renderBoard();
+            checkBingo();
+          };
+          board.appendChild(el);
+        });
+      });
+    }
+
+    function callNumber() {
+      if (called.size >= 75) {
+        document.getElementById('status').textContent = 'ሁሉም ቁጥሮች ተጠርተዋል!';
+        return;
+      }
+      let n;
+      do {
+        n = Math.floor(Math.random() * 75) + 1;
+      } while (called.has(n));
+      called.add(n);
+
+      const letter = letters[Math.floor((n - 1) / 15)];
+      document.getElementById('caller').textContent = `የተጠራ ቁጥር: ${letter}-${n}`;
+    }
+
+    function checkBingo() {
+      const winRow = card.some(row => row.every(cell => cell.marked));
+      const winCol = [0,1,2,3,4].some(c => card.every(row => row[c].marked));
+      const winDiag1 = [0,1,2,3,4].every(i => card[i][i].marked);
+      const winDiag2 = [0,1,2,3,4].every(i => card[i][4 - i].marked);
+
+      document.getElementById('status').textContent =
+        (winRow || winCol || winDiag1 || winDiag2) ? '🎉 BINGO! አሸንፈዋል!' : '';
+    }
+
+    createBoard();
+  </script>
 </body>
 </html>
