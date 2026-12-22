@@ -1,135 +1,418 @@
 <!DOCTYPE html>
 <html lang="am">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Happy Bingo</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <style>
-    body { : sans-serif; text-align: center; padding: 16px; background: #111; color: #fff; margin: 0; }
-    h1 { margin: 8px 0 4px; }
-    .controls { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin: 12px 0; }
-    button { padding: 10px 16px; font-size: 15px; border-radius: 8px; border: 0; cursor: pointer; background: #22c55e; color: #111; font-weight: bold; }
-    button.secondary { background: #334155; color: #fff; }
-    .caller { font-size: 20px; margin: 10px 0; color: #facc15; }
-    .board { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; max-width: 360px; margin: 0 auto; }
-    .header-cell { background: #1e293b; color: #38bdf8; font-weight: bold; padding: 8px 0; border-radius: 6px; }
-    .cell { background: #1f2937; padding: 14px 0; border-radius: 8px; font-size: 18px; font-weight: bold; cursor: pointer; user-select: none; }
-    .cell.marked { background: #16a34a; color: #fff; }
-    .status { margin-top: 14px; font-size: 18px; color: #4ade80; min-height: 24px; }
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --cell: #273549;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #16a34a;
+      --green-bright: #22c55e;
+      --win: #f59e0b;
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+    }
+
+    .app {
+      width: 100%;
+      max-width: 420px;
+    }
+
+    h1 {
+      margin: 4px 0 6px;
+      text-align: center;
+      font-size: 28px;
+    }
+
+    .call-status {
+      text-align: center;
+      color: #facc15;
+      font-weight: 700;
+      font-size: 18px;
+      margin-bottom: 12px;
+      min-height: 26px;
+    }
+
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    button {
+      border: none;
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      color: var(--text);
+      background: var(--card);
+    }
+
+    button.primary {
+      background: var(--green);
+    }
+
+    button.secondary {
+      background: #334155;
+    }
+
+    .board {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px;
+    }
+
+    .header-cell {
+      text-align: center;
+      font-weight: 800;
+      color: #38bdf8;
+      padding: 8px 0;
+      border-radius: 8px;
+      background: rgba(15, 23, 42, 0.6);
+    }
+
+    .cell {
+      aspect-ratio: 1 / 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 10px;
+      background: var(--cell);
+      border: 2px solid transparent;
+      font-size: 20px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+    }
+
+    .cell.free,
+    .cell.marked {
+      background: var(--green);
+      color: #ffffff;
+      border-color: var(--green-bright);
+      transform: scale(0.97);
+    }
+
+    .cell.win-cell {
+      background: var(--win);
+      color: #111827;
+      border-color: #fde68a;
+      font-weight: 900;
+    }
+
+    .bingo-banner {
+      margin-top: 14px;
+      padding: 12px 16px;
+      border-radius: 10px;
+      background: var(--green);
+      color: #ffffff;
+      font-weight: 800;
+      text-align: center;
+      display: none;
+    }
+
+    .bingo-banner.show {
+      display: block;
+    }
+
+    .history-box {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 10px;
+      background: var(--card);
+    }
+
+    .history-title {
+      font-size: 13px;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    .history-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .history-chip {
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: #0f172a;
+      font-size: 13px;
+      font-weight: 700;
+      color: #e2e8f0;
+    }
   </style>
 </head>
 <body>
-  <h1>Happy Bingo</h1>
-  <div class="caller" id="caller">ቁጥር አልተጠራም</div>
+  <div class="app">
+    <h1>Happy Bingo</h1>
+    <div id="callStatus" class="call-status">ቁጥር አልተጠራም</div>
 
-  <div class="controls">
-    <button onclick="callNumber()">ቁጥር ጥራ</button>
-    <button class="secondary" onclick="createBoard()">አዲስ ካርድ</button>
+    <div class="controls">
+      <button id="callBtn" class="primary" type="button">ቁጥር ጥራ</button>
+      <button id="newCardBtn" class="secondary" type="button">አዲስ ካርድ</button>
+    </div>
+
+    <div id="board" class="board"></div>
+
+    <div id="bingoBanner" class="bingo-banner">
+      🎉 BINGO! መስመር ሞልተሃል!
+    </div>
+
+    <div class="history-box">
+      <div class="history-title">የተጠሩ ቁጥሮች (<span id="calledCount">0</span>/75)</div>
+      <div id="historyList" class="history-list"></div>
+    </div>
   </div>
 
-  <div class="board" id="board"></div>
-  <div class="status" id="status"></div>
-
   <script>
-    const ranges = [
-      [1, 15],   // B
-      [16, 30],  // I
-      [31, 45],  // N
-      [46, 60],  // G
-      [61, 75]   // O
-    ];
-    const letters = ['B', 'I', 'N', 'G', 'O'];
-    let card = [];
-    let called = new Set();
-
-    function shuffle(arr) {
-      const a = [...arr];
-      for (let i = a.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [a[i], a[j]] = [a[j], a[i]];
-      }
-      return a;
+    const tg = window.Telegram?.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
     }
 
-    function createBoard() {
-      called.clear();
-      document.getElementById('caller').textContent = 'ቁጥር አልተጠራም';
-      document.getElementById('status').textContent = '';
+    const WIN_LINES = [
+      // 5 አግድም መስመሮች
+      [0, 1, 2, 3, 4],
+      [5, 6, 7, 8, 9],
+      [10, 11, 12, 13, 14],
+      [15, 16, 17, 18, 19],
+      [20, 21, 22, 23, 24],
+      // 5 ቋሚ መስመሮች
+      [0, 5, 10, 15, 20],
+      [1, 6, 11, 16, 21],
+      [2, 7, 12, 17, 22],
+      [3, 8, 13, 18, 23],
+      [4, 9, 14, 19, 24],
+      // 2 ሰያፍ መስመሮች
+      [0, 6, 12, 18, 24],
+      [4, 8, 12, 16, 20]
+    ];
 
-      const cols = ranges.map(([min, max]) => {
+    const RANGES = [
+      { letter: "B", min: 1, max: 15 },
+      { letter: "I", min: 16, max: 30 },
+      { letter: "N", min: 31, max: 45 },
+      { letter: "G", min: 46, max: 60 },
+      { letter: "O", min: 61, max: 75 }
+    ];
+
+    let cardCells = [];
+    let markedIndices = new Set([12]);
+    let calledPool = [];
+    let calledHistory = [];
+    let bingoAnnounced = false;
+    let audioCtx = null;
+
+    function playTone(freq = 620, duration = 0.12) {
+      try {
+        const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+        if (!AudioContextClass) return;
+        if (!audioCtx) audioCtx = new AudioContextClass();
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        gain.gain.value = 0.08;
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+      } catch (_) {}
+    }
+
+    function vibrate(type = "light") {
+      if (tg?.HapticFeedback) {
+        if (type === "success") {
+          tg.HapticFeedback.notificationOccurred("success");
+        } else {
+          tg.HapticFeedback.impactOccurred("light");
+        }
+      } else if (navigator.vibrate) {
+        navigator.vibrate(type === "success" ? [80, 40, 120] : 25);
+      }
+    }
+
+    function shuffle(arr) {
+      const copy = [...arr];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    }
+
+    function generateCard() {
+      const cols = RANGES.map(({ min, max }) => {
         const nums = [];
         for (let n = min; n <= max; n++) nums.push(n);
         return shuffle(nums).slice(0, 5);
       });
 
-      card = [];
-      for (let r = 0; r < 5; r++) {
-        const row = [];
-        for (let c = 0; c < 5; c++) {
-          if (r === 2 && c === 2) {
-            row.push({ value: 'FREE', marked: true });
+      const grid = [];
+      for (let row = 0; row < 5; row++) {
+        for (let col = 0; col < 5; col++) {
+          const idx = row * 5 + col;
+          if (idx === 12) {
+            grid.push({ label: "FREE", value: null, isFree: true });
           } else {
-            row.push({ value: cols[c][r], marked: false });
+            grid.push({ label: String(cols[col][row]), value: cols[col][row], isFree: false });
           }
         }
-        card.push(row);
       }
-      renderBoard();
+      return grid;
     }
 
     function renderBoard() {
-      const board = document.getElementById('board');
-      board.innerHTML = '';
+      const board = document.getElementById("board");
+      board.innerHTML = "";
 
-      letters.forEach(l => {
-        const h = document.createElement('div');
-        h.className = 'header-cell';
-        h.textContent = l;
+      RANGES.forEach(({ letter }) => {
+        const h = document.createElement("div");
+        h.className = "header-cell";
+        h.textContent = letter;
         board.appendChild(h);
       });
 
-      card.forEach((row, r) => {
-        row.forEach((cell, c) => {
-          const el = document.createElement('div');
-          el.className = 'cell' + (cell.marked ? ' marked' : '');
-          el.textContent = cell.value;
-          el.onclick = () => {
-            if (r === 2 && c === 2) return;
-            cell.marked = !cell.marked;
-            renderBoard();
-            checkBingo();
-          };
-          board.appendChild(el);
+      cardCells.forEach((cell, idx) => {
+        const el = document.createElement("div");
+        el.className = "cell";
+        el.dataset.index = idx;
+        el.textContent = cell.label;
+
+        if (cell.isFree) {
+          el.classList.add("free", "marked");
+        } else if (markedIndices.has(idx)) {
+          el.classList.add("marked");
+        }
+
+        el.addEventListener("click", () => toggleCell(idx, el));
+        board.appendChild(el);
+      });
+
+      checkBingo();
+    }
+
+    function toggleCell(index, el) {
+      if (index === 12) return;
+
+      if (markedIndices.has(index)) {
+        markedIndices.delete(index);
+        el.classList.remove("marked");
+        playTone(420, 0.08);
+      } else {
+        markedIndices.add(index);
+        el.classList.add("marked");
+        playTone(680, 0.1);
+        vibrate("light");
+      }
+
+      checkBingo();
+    }
+
+    function checkBingo() {
+      const cellEls = document.querySelectorAll(".cell");
+      cellEls.forEach((el) => el.classList.remove("win-cell"));
+
+      const winLine = WIN_LINES.find((line) =>
+        line.every((idx) => markedIndices.has(idx))
+      );
+
+      const banner = document.getElementById("bingoBanner");
+
+      if (winLine) {
+        winLine.forEach((idx) => {
+          if (cellEls[idx]) cellEls[idx].classList.add("win-cell");
         });
+        banner.classList.add("show");
+
+        if (!bingoAnnounced) {
+          bingoAnnounced = true;
+          playTone(880, 0.25);
+          vibrate("success");
+          if (tg?.showAlert) {
+            tg.showAlert("🎉 BINGO! መስመር ሞልተሃል!");
+          }
+        }
+      } else {
+        banner.classList.remove("show");
+        bingoAnnounced = false;
+      }
+    }
+
+    function getLetterForNumber(n) {
+      const found = RANGES.find((r) => n >= r.min && n <= r.max);
+      return found ? found.letter : "";
+    }
+
+    function renderHistory() {
+      document.getElementById("calledCount").textContent = calledHistory.length;
+      const list = document.getElementById("historyList");
+      list.innerHTML = "";
+      calledHistory.forEach((n) => {
+        const chip = document.createElement("span");
+        chip.className = "history-chip";
+        chip.textContent = `${getLetterForNumber(n)}-${n}`;
+        list.appendChild(chip);
       });
     }
 
     function callNumber() {
-      if (called.size >= 75) {
-        document.getElementById('status').textContent = 'ሁሉም ቁጥሮች ተጠርተዋል!';
+      if (calledPool.length === 0) {
+        document.getElementById("callStatus").textContent = "ሁሉም 75 ቁጥሮች ተጠርተዋል!";
         return;
       }
-      let n;
-      do {
-        n = Math.floor(Math.random() * 75) + 1;
-      } while (called.has(n));
-      called.add(n);
-
-      const letter = letters[Math.floor((n - 1) / 15)];
-      document.getElementById('caller').textContent = `የተጠራ ቁጥር: ${letter}-${n}`;
+      const num = calledPool.pop();
+      calledHistory.unshift(num);
+      document.getElementById("callStatus").textContent =
+        `የተጠራ ቁጥር: ${getLetterForNumber(num)} - ${num}`;
+      playTone(540, 0.14);
+      vibrate("light");
+      renderHistory();
     }
 
-    function checkBingo() {
-      const winRow = card.some(row => row.every(cell => cell.marked));
-      const winCol = [0,1,2,3,4].some(c => card.every(row => row[c].marked));
-      const winDiag1 = [0,1,2,3,4].every(i => card[i][i].marked);
-      const winDiag2 = [0,1,2,3,4].every(i => card[i][4 - i].marked);
-
-      document.getElementById('status').textContent =
-        (winRow || winCol || winDiag1 || winDiag2) ? '🎉 BINGO! አሸንፈዋል!' : '';
+    function resetGame() {
+      cardCells = generateCard();
+      markedIndices = new Set([12]);
+      bingoAnnounced = false;
+      calledPool = shuffle(Array.from({ length: 75 }, (_, i) => i + 1));
+      calledHistory = [];
+      document.getElementById("callStatus").textContent = "ቁጥር አልተጠራም";
+      document.getElementById("bingoBanner").classList.remove("show");
+      renderBoard();
+      renderHistory();
     }
 
-    createBoard();
+    document.getElementById("callBtn").addEventListener("click", callNumber);
+    document.getElementById("newCardBtn").addEventListener("click", resetGame);
+
+    resetGame();
   </script>
 </body>
 </html>
