@@ -1,166 +1,340 @@
-alter table public.bingo_cards
-  add column if not exists payment_status text not null default 'open', -- open | pending_payment | paid
-  add column if not exists tx_ref text,
-  add column if not exists pending_expires_at timestamptz,
-  add column if not exists updated_at timestamptz not null default now();
+<!DOCTYPE html>
+<html lang="am">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Happy Bingo</title>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-hover: #273549;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #ea580c;
+      --mine: #16a34a;
+      --mine-bg: rgba(22, 163, 74, 0.22);
+      --pending: #eab308;
+      --pending-bg: rgba(234, 179, 8, 0.2);
+      --taken: #dc2626;
+      --taken-bg: rgba(220, 38, 38, 0.2);
+      --highlight: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, "Noto Sans Ethiopic", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 16px;
+    }
+    .app { max-width: 520px; margin: 0 auto; }
+    header { text-align: center; margin-bottom: 14px; }
+    header h1 { margin: 0; font-size: 1.6rem; }
+    header p { margin: 4px 0 0; color: var(--muted); font-size: 0.92rem; }
+    .panel {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .player-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .player-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button {
+      border: none; border-radius: 8px; padding: 9px 13px;
+      font-weight: 600; cursor: pointer; color: var(--text); background: var(--border); font-family: inherit;
+    }
+    button.primary { background: var(--accent); }
+    button.filter-active { background: var(--mine); }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .search-row { display: flex; gap: 8px; margin-bottom: 10px; }
+    .search-row input, .modal input {
+      flex: 1; padding: 10px 12px; border-radius: 8px;
+      border: 1px solid var(--border); background: #0b1220; color: var(--text); font-size: 0.95rem; font-family: inherit;
+    }
+    .status-msg { min-height: 20px; font-size: 0.88rem; color: #fbbf24; margin-bottom: 8px; }
+    .pager { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 12px; font-weight: 600; font-size: 0.92rem; }
+    .grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 4px; text-align: center; cursor: pointer;
+    }
+    .card .num { font-weight: 700; font-size: 0.95rem; }
+    .card .state { margin-top: 3px; font-size: 0.74rem; font-weight: 700; color: #cbd5e1; }
+    .card.mine { background: var(--mine-bg); border-color: var(--mine); }
+    .card.mine .state { color: #4ade80; }
+    .card.pending { background: var(--pending-bg); border-color: var(--pending); }
+    .card.pending .state { color: #facc15; }
+    .card.taken { background: var(--taken-bg); border-color: var(--taken); cursor: not-allowed; }
+    .card.taken .state { color: #f87171; }
+    .card.found { outline: 2px solid var(--highlight); }
 
--- ጊዜው ያለፈበትን pending_payment በራስ-ሰር የሚለቅ RPC
-create or replace function public.release_expired_bingo_holds()
-returns void
-language plpgsql
-security definer
-as $$
-begin
-  update public.bingo_cards
-  set
-    owner_telegram_id = null,
-    owner_name = null,
-    payment_status = 'open',
-    tx_ref = null,
-    pending_expires_at = null,
-    updated_at = now()
-  where payment_status = 'pending_payment'
-    and pending_expires_at is not null
-    and pending_expires_at < now();
-end;
-$$;
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.7);
+      display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%; max-width: 420px; background: var(--card);
+      border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+    }
+    .modal h3 { margin: 0 0 8px; }
+    .modal p { margin: 0 0 10px; color: var(--muted); font-size: 0.9rem; line-height: 1.45; }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>Happy Bingo</h1>
+      <p>ከ 1 እስከ 1000 ካርቴላ ምረጥ • Telebirr ክፍያ</p>
+    </header>
 
--- ካርቴላን ለ10 ደቂቃ pending_payment የሚይዝ RPC
-create or replace function public.hold_bingo_card(
-  p_card int,
-  p_telegram_id text,
-  p_name text
-)
-returns table (
-  status text,
-  card_number int,
-  owner_telegram_id text,
-  owner_name text,
-  payment_status text,
-  pending_expires_at timestamptz
-)
-language plpgsql
-security definer
-as $$
-declare
-  v_row public.bingo_cards%rowtype;
-begin
-  perform public.release_expired_bingo_holds();
+    <div class="panel player-row">
+      <div>ተጫዋች: <strong id="playerName">Abush</strong></div>
+      <div class="player-actions">
+        <button id="myCardsBtn" type="button">የእኔ ካርቴላዎች (0)</button>
+        <button id="addCardsBtn" class="primary" type="button">አድስ</button>
+      </div>
+    </div>
 
-  select * into v_row
-  from public.bingo_cards
-  where public.bingo_cards.card_number = p_card
-  for update;
+    <div class="panel">
+      <div class="search-row">
+        <input id="searchInput" type="number" min="1" max="1000" placeholder="የካርቴላ ቁጥር ፈልግ (1-1000)" />
+        <button id="goBtn" class="primary" type="button">ግባ</button>
+      </div>
+      <div id="statusMsg" class="status-msg"></div>
+      <div class="pager">
+        <button id="prevBtn" type="button">◀ ቀዳሚ</button>
+        <span id="pageLabel">ገጽ 1 / 20 (1–50)</span>
+        <button id="nextBtn" type="button">ቀጣይ ▶</button>
+      </div>
+      <div id="grid" class="grid"></div>
+    </div>
+  </div>
 
-  if not found then
-    insert into public.bingo_cards (
-      card_number, owner_telegram_id, owner_name, payment_status, pending_expires_at
-    )
-    values (
-      p_card, p_telegram_id, p_name, 'pending_payment', now() + interval '10 minutes'
-    )
-    returning * into v_row;
+  <div id="payModal" class="modal-backdrop">
+    <div class="modal">
+      <h3 id="payTitle">ካርቴላ #1 — Telebirr ክፍያ</h3>
+      <p id="payInstructions"></p>
+      <input id="txInput" type="text" placeholder="Telebirr Transaction ID / Receipt (ለምሳሌ: CGR123456)" />
+      <div class="modal-actions">
+        <button id="cancelPayBtn" type="button">ዝጋ</button>
+        <button id="submitTxBtn" class="primary" type="button">ደረሰኝ ላክ</button>
+      </div>
+    </div>
+  </div>
 
-    return query select 'held'::text, v_row.card_number, v_row.owner_telegram_id, v_row.owner_name, v_row.payment_status, v_row.pending_expires_at;
-    return;
-  end if;
+  <script>
+    const SUPABASE_URL = "YOUR_SUPABASE_URL";
+    const SUPABASE_ANON_KEY = "YOUR_SUPABASE_ANON_KEY";
+    const NOTIFY_TX_URL = "https://YOUR-BACKEND-DOMAIN/notify/tx";
+    const TELEBIRR_RECEIVER = "09XXXXXXXX (Happy Bingo)";
+    const CARD_PRICE_ETB = 50;
 
-  if v_row.payment_status = 'paid' then
-    return query select 'paid'::text, v_row.card_number, v_row.owner_telegram_id, v_row.owner_name, v_row.payment_status, v_row.pending_expires_at;
-    return;
-  end if;
+    const TOTAL = 1000, PER_PAGE = 50, TOTAL_PAGES = TOTAL / PER_PAGE;
+    const tg = window.Telegram?.WebApp;
+    const tgUser = tg?.initDataUnsafe?.user;
+    if (tg) { try { tg.ready(); tg.expand(); } catch (_) {} }
 
-  if v_row.payment_status = 'pending_payment' and v_row.owner_telegram_id is distinct from p_telegram_id then
-    return query select 'taken'::text, v_row.card_number, v_row.owner_telegram_id, v_row.owner_name, v_row.payment_status, v_row.pending_expires_at;
-    return;
-  end if;
+    const playerId = String(tgUser?.id || "guest_abush");
+    const playerName = tgUser?.first_name || "Abush";
+    document.getElementById("playerName").textContent = playerName;
 
-  update public.bingo_cards
-  set
-    owner_telegram_id = p_telegram_id,
-    owner_name = p_name,
-    payment_status = 'pending_payment',
-    pending_expires_at = now() + interval '10 minutes',
-    updated_at = now()
-  where public.bingo_cards.card_number = p_card
-  returning * into v_row;
+    const db = (window.supabase && !SUPABASE_URL.startsWith("YOUR_"))
+      ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY)
+      : null;
 
-  return query select 'held'::text, v_row.card_number, v_row.owner_telegram_id, v_row.owner_name, v_row.payment_status, v_row.pending_expires_at;
-end;
-$$;
+    let currentPage = 1, onlyMine = false, highlightedCard = null, activePayCard = null;
+    const cardMap = new Map();
 
--- ተጫዋች የTelebirr Transaction ID የሚያስገባበት RPC
-create or replace function public.submit_bingo_tx(
-  p_card int,
-  p_telegram_id text,
-  p_tx_ref text
-)
-returns table (
-  status text,
-  card_number int,
-  tx_ref text
-)
-language plpgsql
-security definer
-as $$
-declare
-  v_row public.bingo_cards%rowtype;
-begin
-  select * into v_row
-  from public.bingo_cards
-  where public.bingo_cards.card_number = p_card
-  for update;
+    const gridEl = document.getElementById("grid");
+    const pageLabelEl = document.getElementById("pageLabel");
+    const statusMsg = document.getElementById("statusMsg");
+    const payModal = document.getElementById("payModal");
+    const txInput = document.getElementById("txInput");
+    const myCardsBtn = document.getElementById("myCardsBtn");
 
-  if not found or v_row.owner_telegram_id is distinct from p_telegram_id then
-    return query select 'not_owner'::text, p_card, null::text;
-    return;
-  end if;
+    async function loadPage(start, end) {
+      if (!db) return;
+      const { data, error } = await db
+        .from("bingo_cards")
+        .select("card_number, owner_telegram_id, owner_name, payment_status")
+        .gte("card_number", start).lte("card_number", end);
+      if (error) return;
+      for (let n = start; n <= end; n++) cardMap.delete(n);
+      (data || []).forEach(r => {
+        if (r.owner_telegram_id) cardMap.set(r.card_number, r);
+      });
+    }
 
-  update public.bingo_cards
-  set
-    tx_ref = p_tx_ref,
-    payment_status = 'pending_payment',
-    pending_expires_at = now() + interval '30 minutes',
-    updated_at = now()
-  where public.bingo_cards.card_number = p_card
-  returning * into v_row;
+    async function loadMyCards() {
+      if (!db) return;
+      const { data, error } = await db
+        .from("bingo_cards")
+        .select("card_number, owner_telegram_id, owner_name, payment_status")
+        .eq("owner_telegram_id", playerId);
+      if (error) return;
+      (data || []).forEach(r => {
+        if (r.owner_telegram_id) cardMap.set(r.card_number, r);
+      });
+    }
 
-  return query select 'submitted'::text, v_row.card_number, v_row.tx_ref;
-end;
-$$;
+    function updateBadge() {
+      let c = 0;
+      cardMap.forEach(v => { if (v.owner_telegram_id === playerId) c++; });
+      myCardsBtn.textContent = `የእኔ ካርቴላዎች (${c})`;
+      myCardsBtn.classList.toggle("filter-active", onlyMine);
+    }
 
--- አድሚን ክፍያን የሚያጸድቅበት RPC (ከባክ-ኤንድ service_role ወይም webhook ይጠራል)
-create or replace function public.approve_bingo_card(p_card int)
-returns boolean
-language plpgsql
-security definer
-as $$
-begin
-  update public.bingo_cards
-  set
-    payment_status = 'paid',
-    pending_expires_at = null,
-    updated_at = now()
-  where card_number = p_card;
-  return found;
-end;
-$$;
+    function buildCardEl(num) {
+      const info = cardMap.get(num);
+      const isMine = info?.owner_telegram_id === playerId;
+      const isPaid = info?.payment_status === "paid";
+      const isPending = info?.payment_status === "pending_payment";
 
-create or replace function public.reject_bingo_card(p_card int)
-returns boolean
-language plpgsql
-security definer
-as $$
-begin
-  update public.bingo_cards
-  set
-    owner_telegram_id = null,
-    owner_name = null,
-    payment_status = 'open',
-    tx_ref = null,
-    pending_expires_at = null,
-    updated_at = now()
-  where card_number = p_card;
-  return found;
-end;
-$$;
+      const el = document.createElement("div");
+      let cls = "card", label = "ክፍት";
+      if (isPaid && isMine) { cls += " mine"; label = "የእኔ (ጸድቋል)"; }
+      else if (isPaid) { cls += " taken"; label = "ተይዟል"; }
+      else if (isPending && isMine) { cls += " pending"; label = "በመጠባበቅ"; }
+      else if (isPending) { cls += " taken"; label = "ተይዟል"; }
+      if (highlightedCard === num) cls += " found";
+
+      el.className = cls;
+      el.innerHTML = `<div class="num">#${num}</div><div class="state">${label}</div>`;
+      el.onclick = () => onCardClick(num);
+      return el;
+    }
+
+    async function render() {
+      gridEl.innerHTML = "";
+      updateBadge();
+
+      if (onlyMine) {
+        await loadMyCards();
+        const mineList = [];
+        cardMap.forEach((v, k) => { if (v.owner_telegram_id === playerId) mineList.push(k); });
+        mineList.sort((a, b) => a - b);
+        updateBadge();
+        pageLabelEl.textContent = `የእኔ ካርቴላዎች (${mineList.length})`;
+        document.getElementById("prevBtn").disabled = true;
+        document.getElementById("nextBtn").disabled = true;
+        if (!mineList.length) {
+          statusMsg.textContent = "እስካሁን የተመረጠ ካርቴላ የለም።";
+          return;
+        }
+        mineList.forEach(num => gridEl.appendChild(buildCardEl(num)));
+        return;
+      }
+
+      const start = (currentPage - 1) * PER_PAGE + 1;
+      const end = Math.min(currentPage * PER_PAGE, TOTAL);
+      pageLabelEl.textContent = `ገጽ ${currentPage} / ${TOTAL_PAGES} (${start}–${end})`;
+      document.getElementById("prevBtn").disabled = currentPage <= 1;
+      document.getElementById("nextBtn").disabled = currentPage >= TOTAL_PAGES;
+
+      await loadPage(start, end);
+      updateBadge();
+
+      for (let num = start; num <= end; num++) {
+        gridEl.appendChild(buildCardEl(num));
+      }
+    }
+
+    function openPayModal(num) {
+      activePayCard = num;
+      txInput.value = "";
+      document.getElementById("payTitle").textContent = `ካርቴላ #${num} — Telebirr ክፍያ`;
+      document.getElementById("payInstructions").innerHTML =
+        `ወደ <strong>${TELEBIRR_RECEIVER}</strong> <strong>${CARD_PRICE_ETB} ETB</strong> በTelebirr ይላኩ (ለ10 ደቂቃ ተይዞልዎታል)። ከዚያ የደረሰኝ ቁጥሩን ከታች ያስገቡ:`;
+      payModal.classList.add("open");
+    }
+
+    async function onCardClick(num) {
+      highlightedCard = num;
+      const existing = cardMap.get(num);
+      if (existing?.payment_status === "paid") {
+        statusMsg.textContent = `ካርቴላ #${num} ክፍያው ተረጋግጦ ተይዟል።`;
+        return;
+      }
+      if (existing?.owner_telegram_id && existing.owner_telegram_id !== playerId) {
+        statusMsg.textContent = `ካርቴላ #${num} በሌላ ተጫዋች ተይዟል።`;
+        return;
+      }
+      if (!db) { openPayModal(num); return; }
+
+      const { data, error } = await db.rpc("hold_bingo_card", {
+        p_card: num, p_telegram_id: playerId, p_name: playerName
+      });
+      if (error || !data?.length) {
+        statusMsg.textContent = "መያዝ አልተቻለም፤ እንደገና ይሞክሩ።";
+        return;
+      }
+      const res = data[0];
+      if (res.status === "taken" || res.status === "paid") {
+        statusMsg.textContent = `ካርቴላ #${num} አሁን ተይዟል።`;
+        await render();
+        return;
+      }
+      await render();
+      openPayModal(num);
+    }
+
+    document.getElementById("cancelPayBtn").onclick = () => payModal.classList.remove("open");
+
+    document.getElementById("submitTxBtn").onclick = async () => {
+      const txRef = txInput.value.trim();
+      if (!txRef || !activePayCard) {
+        statusMsg.textContent = "እባክዎ የTelebirr Transaction ID ያስገቡ።";
+        return;
+      }
+      if (db) {
+        await db.rpc("submit_bingo_tx", {
+          p_card: activePayCard, p_telegram_id: playerId, p_tx_ref: txRef
+        });
+      }
+      if (!NOTIFY_TX_URL.includes("YOUR-BACKEND-DOMAIN")) {
+        fetch(NOTIFY_TX_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            card_number: activePayCard,
+            owner_telegram_id: playerId,
+            owner_name: playerName,
+            tx_ref: txRef,
+            amount: CARD_PRICE_ETB
+          })
+        }).catch(() => {});
+      }
+      payModal.classList.remove("open");
+      statusMsg.textContent = `የካርቴላ #${activePayCard} ደረሰኝ ተልኳል፤ የአድሚን ማረጋገጫ በመጠበቅ ላይ።`;
+      await render();
+    };
+
+    myCardsBtn.onclick = () => {
+      onlyMine = !onlyMine;
+      statusMsg.textContent = "";
+      render();
+    };
+
+    document.getElementById("prevBtn").onclick = () => { if (currentPage > 1) { currentPage--; render(); } };
+    document.getElementById("nextBtn").onclick = () => { if (currentPage < TOTAL_PAGES) { currentPage++; render(); } };
+    document.getElementById("addCardsBtn").onclick = () => render();
+    document.getElementById("goBtn").onclick = () => {
+      const n = Number(document.getElementById("searchInput").value);
+      if (n >= 1 && n <= TOTAL) {
+        onlyMine = false;
+        currentPage = Math.ceil(n / PER_PAGE);
+        highlightedCard = n;
+        render();
+      }
+    };
+
+    render();
+  </script>
+</body>
+</html>
