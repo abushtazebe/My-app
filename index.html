@@ -1,31 +1,42 @@
-import os
-import requests
-from flask import Flask, request
+@app.post("/webhook/bingo-card")
+def bingo_card_webhook():
+    # Optional shared secret header check
+    secret = request.headers.get("x-webhook-secret")
+    if secret != os.environ.get("WEBHOOK_SECRET"):
+        return {"ok": False}, 401
 
-app = Flask(__name__)
+    body = request.get_json(silent=True) or {}
+    record = body.get("record") or {}
+    old_record = body.get("old_record") or {}
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-WEBAPP_URL = "https://abushtazebe.github.io/My-app/"
-API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
+    card_number = record.get("card_number")
+    owner_id = record.get("owner_telegram_id")
+    owner_name = record.get("owner_name") or "ተጫዋች"
+    old_owner_id = old_record.get("owner_telegram_id")
 
+    admin_chat_id = os.environ.get("ADMIN_CHAT_ID")
 
-@app.post("/webhook/telegram")
-def telegram_webhook():
-    update = request.get_json(silent=True) or {}
-    message = update.get("message") or {}
-    chat_id = message.get("chat", {}).get("id")
-    text = (message.get("text") or "").strip()
+    if owner_id and owner_id != old_owner_id:
+        # 1) ለተጫዋቹ ማሳወቂያ (numeric Telegram ID ሲሆን ብቻ)
+        if str(owner_id).isdigit():
+            requests.post(
+                f"{API_URL}/sendMessage",
+                json={
+                    "chat_id": int(owner_id),
+                    "text": f"✅ ካርቴላ #{card_number} በተሳካ ሁኔታ ተይዟል።",
+                },
+                timeout=10,
+            )
 
-    if chat_id and text.startswith("/start"):
-        payload = {
-            "chat_id": chat_id,
-            "text": "እንኳን ወደ Happy Bingo በደህና መጡ! ከ1–1000 ካርቴላ ለመምረጥ ከታች ያለውን ቁልፍ ይጫኑ።",
-            "reply_markup": {
-                "inline_keyboard": [
-                    [{"text": "🎰 Happy Bingo ክፈት", "web_app": {"url": WEBAPP_URL}}]
-                ]
-            },
-        }
-        requests.post(f"{API_URL}/sendMessage", json=payload, timeout=10)
+        # 2) ለአድሚን ማሳወቂያ
+        if admin_chat_id:
+            requests.post(
+                f"{API_URL}/sendMessage",
+                json={
+                    "chat_id": admin_chat_id,
+                    "text": f"📌 {owner_name} ({owner_id}) ካርቴላ #{card_number}ን መርጧል።",
+                },
+                timeout=10,
+            )
 
     return {"ok": True}
