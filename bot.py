@@ -3,7 +3,8 @@ import os
 import sqlite3
 import time
 import urllib.request
-
+​import threading
+​from http.server import BaseHTTPRequestHandler, HTTPServer  
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_CHAT_ID = int(os.environ.get("ADMIN_CHAT_ID", "0"))
 WEB_APP_URL = "https://abushtazebe.github.io/My-app/?v=13"
@@ -16,6 +17,19 @@ DB_PATH = "happy_bingo.db"
 
 user_states = {}
 
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
 
 def api_call(method, payload):
     data = json.dumps(payload).encode("utf-8")
@@ -412,8 +426,28 @@ def handle_callback(cb):
         set_tx_status(tx_id, "rejected")
         send_message(user_id, f"❌ ጥያቄ #{tx_id} ({tx_type} - {amount} ETB) ተሰርዟል።")
         answer_callback(cb_id, "ተሰርዟል ❌")
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
 
+    def log_message(self, format, *args):
+        return
 
+def start_health_server():
+    port = int(os.environ.get("PORT", "10000"))
+    server = HTTPServer(("0.0.0.0", port), _HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+def run_polling():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is required")
+    start_health_server()
+    init_db()
+    offset = 0
+
+የ_HealthHandler እና start_health_server()
 def run_polling():
     if not BOT_TOKEN:
         raise RuntimeError("BOT_TOKEN environment variable is missing.")
