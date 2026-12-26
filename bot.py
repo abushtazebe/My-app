@@ -12,7 +12,8 @@ ADMIN_RAW = os.environ.get("ADMIN_CHAT_ID", "").strip()
 ADMIN_CHAT_ID = int(ADMIN_RAW) if ADMIN_RAW.lstrip("-").isdigit() else 0
 
 WEB_APP_URL = os.environ.get(
-    "WEB_APP_URL", "https://abushtazebe.github.io/my-apps/"
+       "WEB_APP_URL", "https://abushtazebe.github.io/My-app/"
+ 
 ).strip()
 TELEBIRR_PHONE = os.environ.get("TELEBIRR_PHONE", "0922918476").strip()
 TELEBIRR_NAME = os.environ.get("TELEBIRR_NAME", "Mahder tazebe").strip()
