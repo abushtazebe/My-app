@@ -134,7 +134,7 @@ def get_deposit(dep_id):
         cur = conn.cursor()
         cur.execute(
             "SELECT id, chat_id, amount, ref_code, status FROM deposits WHERE id = ?",
-            (int(dep_id),),
+            (int(dep_id),)
         )
         row = cur.fetchone()
         conn.close()
