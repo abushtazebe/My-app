@@ -1,17 +1,20 @@
-import asyncio
-import io
-import json
 import os
-import random
-import threading
-import time
-import uuid
-from flask import Flask
-from PIL import Image, ImageDraw
+import sqlite3
+from datetime import datetime
+from urllib.parse import urlencode
+
+try:
+    import psycopg
+    from psycopg.rows import dict_row
+except ImportError:
+    psycopg = None
+
 from telegram import (
+    BotCommand,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.ext import (
     Application,
@@ -22,581 +25,477 @@ from telegram.ext import (
     filters,
 )
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
-OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-WEB_APP_URL = os.getenv("WEB_APP_URL", "https://abushtazebe.github.io/my-apps/")
-
-TOTAL_CARDS = 1000
-STAKE_ETB = 10
-PRIZE_RATIO = 0.8
-ROUND_SECONDS = 300  # 5 ደቂቃ
-CALL_INTERVAL_SECONDS = 4  # ቁጥር የሚጠራበት ክፍተት (ሰከንድ)
-
-taken_cards: set[int] = set()
-card_owners: dict[int, dict] = {}
-player_cartelas: dict[int, list[list[int | str]]] = {}
-pending_withdrawals: dict[str, dict] = {}
-user_balances: dict[int, int] = {}
-
-round_started_at: float | None = None
-reset_task: asyncio.Task | None = None
-caller_task: asyncio.Task | None = None
-game_running: bool = False
-called_numbers: list[int] = []
-remaining_numbers: list[int] = []
-main_app: Application | None = None
-
-# --- ለRender Web Service ፖርት ማስከፈቻ ---
-web_app = Flask(__name__)
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+GAME_URL = os.environ.get(
+    "GAME_URL", "https://abushtazebe.github.io/my-apps/happy_bingo.html"
+).strip()
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DB_PATH = os.environ.get("DB_PATH", "happy_bingo.db")
 
 
-@web_app.route("/")
-@web_app.route("/health")
-def health_check():
-    return "Happy Bingo Bot is running", 200
+def is_postgres() -> bool:
+    return bool(DATABASE_URL and psycopg is not None)
 
 
-def start_web_server() -> None:
-    port = int(os.getenv("PORT", "10000"))
-    web_app.run(host="0.0.0.0", port=port, use_reloader=False)
+def get_conn():
+    if is_postgres():
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-def bingo_letter(num: int) -> str:
-    if num <= 15:
-        return "B"
-    if num <= 30:
-        return "I"
-    if num <= 45:
-        return "N"
-    if num <= 60:
-        return "G"
-    return "O"
+def init_db():
+    with get_conn() as conn:
+        if is_postgres():
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id BIGINT PRIMARY KEY,
+                    full_name TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    play_balance DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                    withdrawable_balance DOUBLE PRECISION NOT NULL DEFAULT 0.0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id SERIAL PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    tx_type TEXT NOT NULL,
+                    method TEXT NOT NULL DEFAULT '',
+                    amount DOUBLE PRECISION NOT NULL,
+                    status TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+        else:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    full_name TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    play_balance REAL NOT NULL DEFAULT 0.0,
+                    withdrawable_balance REAL NOT NULL DEFAULT 0.0
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    tx_type TEXT NOT NULL,
+                    method TEXT NOT NULL DEFAULT '',
+                    amount REAL NOT NULL,
+                    status TEXT NOT NULL,
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+        conn.commit()
 
 
-def generate_5x5_cartela(seed_num: int | None = None) -> list[list[int | str]]:
-    """5x5 የቢንጎ ካርቴላ (B:1-15, I:16-30, N:31-45 + FREE, G:46-60, O:61-75)"""
-    rng = random.Random(seed_num) if seed_num is not None else random.Random()
-    cols_ranges = [
-        range(1, 16),
-        range(16, 31),
-        range(31, 46),
-        range(46, 61),
-        range(61, 76),
-    ]
-    columns = [rng.sample(list(r), 5) for r in cols_ranges]
-    grid: list[list[int | str]] = []
-    for row_idx in range(5):
-        row: list[int | str] = []
-        for col_idx in range(5):
-            if row_idx == 2 and col_idx == 2:
-                row.append("FREE")
-            else:
-                row.append(columns[col_idx][row_idx])
-        grid.append(row)
-    return grid
+def ensure_user(user_id: int):
+    sql = (
+        "INSERT INTO users (user_id) VALUES (%s) ON CONFLICT (user_id) DO NOTHING"
+        if is_postgres()
+        else "INSERT OR IGNORE INTO users (user_id) VALUES (?)"
+    )
+    with get_conn() as conn:
+        conn.execute(sql, (user_id,))
+        conn.commit()
 
 
-def render_cartela_image(card_no: int, grid: list[list[int | str]]) -> io.BytesIO:
-    """5x5 ካርቴላ ምስል (የተጠሩ ቁጥሮች በአረንጓዴ ይደምቃሉ)"""
-    cell = 92
-    pad = 10
-    header_h = 110
-    w = 5 * (cell + pad) + pad * 2
-    h = header_h + 5 * (cell + pad) + pad * 2
-
-    img = Image.new("RGB", (w, h), "#0f172a")
-    draw = ImageDraw.Draw(img)
-
-    draw.text((pad * 2, 22), f"Happy Bingo — ካርቴላ #{card_no}", fill="#f8fafc")
-    letters = ["B", "I", "N", "G", "O"]
-    for c, ch in enumerate(letters):
-        x0 = pad * 2 + c * (cell + pad)
-        draw.rounded_rectangle([x0, 62, x0 + cell, 102], radius=8, fill="#2563eb")
-        draw.text((x0 + 36, 73), ch, fill="#ffffff")
-
-    called_set = set(called_numbers)
-    for r in range(5):
-        for c in range(5):
-            val = grid[r][c]
-            x0 = pad * 2 + c * (cell + pad)
-            y0 = header_h + pad + r * (cell + pad)
-            x1 = x0 + cell
-            y1 = y0 + cell
-
-            if val == "FREE":
-                fill = "#d97706"
-                txt = "FREE"
-            elif val in called_set:
-                fill = "#16a34a"
-                txt = str(val)
-            else:
-                fill = "#1e293b"
-                txt = str(val)
-
-            draw.rounded_rectangle([x0, y0, x1, y1], radius=10, fill=fill, outline="#64748b", width=2)
-            draw.text((x0 + 24, y0 + 36), txt, fill="#ffffff")
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf
+def get_user(user_id: int):
+    ensure_user(user_id)
+    sql = "SELECT * FROM users WHERE user_id = %s" if is_postgres() else "SELECT * FROM users WHERE user_id = ?"
+    with get_conn() as conn:
+        return conn.execute(sql, (user_id,)).fetchone()
 
 
-def render_board_image() -> io.BytesIO:
-    """20x50 ቁመታዊ፣ ለሞባይል ግልጽ የ1-1000 ቦርድ ምስል"""
-    cols = 20
-    rows = 50
-    cell = 28
-    pad = 3
-    w = cols * (cell + pad) + pad
-    h = rows * (cell + pad) + pad
-
-    img = Image.new("RGB", (w, h), "#0b1120")
-    draw = ImageDraw.Draw(img)
-
-    for num in range(1, TOTAL_CARDS + 1):
-        idx = num - 1
-        r = idx // cols
-        c = idx % cols
-        x0 = pad + c * (cell + pad)
-        y0 = pad + r * (cell + pad)
-        x1 = x0 + cell
-        y1 = y0 + cell
-
-        is_taken = num in taken_cards
-        fill = "#dc2626" if is_taken else "#1e293b"
-        outline = "#f87171" if is_taken else "#475569"
-        text_color = "#ffffff" if is_taken else "#e2e8f0"
-
-        draw.rounded_rectangle([x0, y0, x1, y1], radius=4, fill=fill, outline=outline, width=1)
-        label = str(num) if num <= 999 else "1K"
-        draw.text((x0 + 5, y0 + 8), label, fill=text_color)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    return buf
+def get_balance(user_id: int) -> dict:
+    user = get_user(user_id)
+    play_bal = float(user["play_balance"])
+    win_bal = float(user["withdrawable_balance"])
+    return {
+        "play_balance": play_bal,
+        "withdrawable_balance": win_bal,
+        "total_balance": play_bal + win_bal,
+    }
 
 
-def board_caption() -> str:
-    count = len(taken_cards)
-    prize = int(count * STAKE_ETB * PRIZE_RATIO)
-    owner_cut = int(count * STAKE_ETB * (1 - PRIZE_RATIO))
-    last_call = f"{bingo_letter(called_numbers[-1])}-{called_numbers[-1]}" if called_numbers else "ገና አልተጠራም"
-    status = "🟢 እየተጠራ ነው" if game_running else "⏸ ተቋርጧል"
+def add_tx(user_id: int, tx_type: str, amount: float, status: str, method: str = "", note: str = "") -> int:
+    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+    with get_conn() as conn:
+        if is_postgres():
+            row = conn.execute(
+                """
+                INSERT INTO transactions (user_id, tx_type, method, amount, status, note, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (user_id, tx_type, method, amount, status, note, now_str),
+            ).fetchone()
+            tx_id = int(row["id"])
+        else:
+            cur = conn.execute(
+                """
+                INSERT INTO transactions (user_id, tx_type, method, amount, status, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (user_id, tx_type, method, amount, status, note, now_str),
+            )
+            tx_id = int(cur.lastrowid)
+        conn.commit()
+        return tx_id
 
-    rem_text = ""
-    if round_started_at is not None:
-        rem = max(0, int(ROUND_SECONDS - (time.time() - round_started_at)))
-        rem_text = f"\n⏳ ቀሪ ጊዜ: {rem // 60}:{rem % 60:02d}"
 
-    return (
-        f"🎮 Happy Bingo ቦርድ (1–1000)\n"
-        f"ሁኔታ: {status}\n"
-        f"📢 የመጨረሻ ጥሪ: {last_call} ({len(called_numbers)}/75)\n"
-        f"👥 የሰው ብዛት: {count}\n"
-        f"🏆 ሽልማቱ (80%): {prize} ብር | 💼 ባለቤት (20%): {owner_cut} ብር"
-        f"{rem_text}\n"
-        f"🟥 የተያዘ | ⬛ ክፍት"
+def decide_transaction(tx_id: int, approved: bool) -> dict:
+    select_sql = "SELECT * FROM transactions WHERE id = %s" if is_postgres() else "SELECT * FROM transactions WHERE id = ?"
+    with get_conn() as conn:
+        tx = conn.execute(select_sql, (tx_id,)).fetchone()
+        if not tx or tx["status"] != "pending":
+            return {"ok": False, "reason": "already_processed"}
+
+        user_id = int(tx["user_id"])
+        amount = float(tx["amount"])
+        tx_type = tx["tx_type"]
+        ensure_user(user_id)
+
+        if not approved:
+            upd = "UPDATE transactions SET status = 'rejected' WHERE id = %s" if is_postgres() else "UPDATE transactions SET status = 'rejected' WHERE id = ?"
+            conn.execute(upd, (tx_id,))
+            conn.commit()
+            return {"ok": True, "status": "rejected", "user_id": user_id, "amount": amount, "tx_type": tx_type}
+
+        if tx_type == "deposit":
+            add_sql = (
+                "UPDATE users SET play_balance = play_balance + %s WHERE user_id = %s"
+                if is_postgres()
+                else "UPDATE users SET play_balance = play_balance + ? WHERE user_id = ?"
+            )
+            conn.execute(add_sql, (amount, user_id))
+        elif tx_type == "withdraw":
+            bal = get_balance(user_id)
+            if bal["withdrawable_balance"] < amount:
+                return {"ok": False, "reason": "insufficient_balance"}
+            sub_sql = (
+                "UPDATE users SET withdrawable_balance = withdrawable_balance - %s WHERE user_id = %s"
+                if is_postgres()
+                else "UPDATE users SET withdrawable_balance = withdrawable_balance - ? WHERE user_id = ?"
+            )
+            conn.execute(sub_sql, (amount, user_id))
+
+        done_sql = "UPDATE transactions SET status = 'approved' WHERE id = %s" if is_postgres() else "UPDATE transactions SET status = 'approved' WHERE id = ?"
+        conn.execute(done_sql, (tx_id,))
+        conn.commit()
+        return {"ok": True, "status": "approved", "user_id": user_id, "amount": amount, "tx_type": tx_type}
+
+
+def build_game_url(room: int, balance: float, user_id: int) -> str:
+    sep = "&" if "?" in GAME_URL else "?"
+    query = urlencode({"room": room, "balance": f"{balance:.2f}", "user_id": user_id})
+    return f"{GAME_URL}{sep}{query}"
+
+
+async def post_init(app: Application):
+    await app.bot.set_my_commands([
+        BotCommand("play", "Play 🎮"),
+        BotCommand("balance", "My balance"),
+        BotCommand("deposit", "Deposit"),
+        BotCommand("withdraw", "Withdraw"),
+        BotCommand("history", "Transaction history"),
+        BotCommand("instructions", "Instruction"),
+        BotCommand("register", "Register"),
+    ])
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ensure_user(update.effective_user.id)
+    await update.message.reply_text(
+        "🎉 *እንኳን ወደ Happy Bingo በደህና መጡ!*\n\n"
+        "ከታች ያለውን *Menu* በመንካት 7ቱን አማራጮች ይጠቀሙ።",
+        parse_mode="Markdown",
     )
 
 
-def owner_control_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("▶️ ጨዋታ ጀምር (ጥሪ)", callback_data="owner_start_game"),
-            InlineKeyboardButton("⏹ አቁም", callback_data="owner_stop_game"),
-        ],
-        [
-            InlineKeyboardButton("📣 ቀጣይ ቁጥር ጥራ", callback_data="owner_call_one"),
-            InlineKeyboardButton("🔄 5 ደቂቃ ቆጣሪ", callback_data="owner_start_timer"),
-        ],
-        [
-            InlineKeyboardButton("🗑 Reset ቦርድ", callback_data="owner_reset_now"),
-        ],
-    ])
+async def cmd_register(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ensure_user(update.effective_user.id)
+    context.user_data["state"] = "awaiting_reg_name"
+    await update.message.reply_text(
+        "📝 *ምዝገባ (Register)*\n\nእባክዎ ሙሉ ስምዎን ያስገቡ፦",
+        parse_mode="Markdown",
+    )
 
 
-async def notify_players_call(num: int) -> None:
-    if not main_app:
-        return
-    label = f"{bingo_letter(num)}-{num}"
-    recent = ", ".join(f"{bingo_letter(n)}-{n}" for n in called_numbers[-6:])
-    for uid in list(card_owners.values()):
-        chat_id = uid.get("id")
-        if not chat_id:
-            continue
-        try:
-            await main_app.bot.send_message(
-                chat_id=chat_id,
-                text=f"📢 የተጠራ ቁጥር: *{label}*\nየቅርብ ጊዜ ጥሪዎች: {recent}",
-                parse_mode="Markdown",
-            )
-        except Exception:
-            pass
+async def cmd_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    bal = get_balance(user_id)
+    total_bal = bal["total_balance"]
 
+    url_10 = build_game_url(10, total_bal, user_id)
+    url_50 = build_game_url(50, total_bal, user_id)
 
-async def auto_caller_worker() -> None:
-    global game_running, remaining_numbers
-    try:
-        while game_running:
-            if not remaining_numbers:
-                game_running = False
-                if OWNER_ID and main_app:
-                    await main_app.bot.send_message(chat_id=OWNER_ID, text="🏁 75ቱም ቁጥሮች ተጠርተው ዙሩ አልቋል።")
-                break
-            num = remaining_numbers.pop()
-            called_numbers.append(num)
-            if OWNER_ID and main_app:
-                await main_app.bot.send_message(
-                    chat_id=OWNER_ID,
-                    text=f"📢 ተጠራ: {bingo_letter(num)}-{num} ({len(called_numbers)}/75)",
-                )
-            await notify_players_call(num)
-            await asyncio.sleep(CALL_INTERVAL_SECONDS)
-    except asyncio.CancelledError:
-        return
-
-
-async def start_auto_caller() -> None:
-    global game_running, remaining_numbers, called_numbers, caller_task
-    if not remaining_numbers and not called_numbers:
-        remaining_numbers = list(range(1, 76))
-        random.shuffle(remaining_numbers)
-    elif not remaining_numbers:
-        remaining_numbers = [n for n in range(1, 76) if n not in called_numbers]
-        random.shuffle(remaining_numbers)
-
-    game_running = True
-    if caller_task and not caller_task.done():
-        caller_task.cancel()
-    caller_task = asyncio.create_task(auto_caller_worker())
-
-
-async def stop_auto_caller() -> None:
-    global game_running, caller_task
-    game_running = False
-    if caller_task and not caller_task.done():
-        caller_task.cancel()
-
-
-async def perform_reset(notify_owner: bool = True) -> None:
-    global round_started_at, called_numbers, remaining_numbers
-    await stop_auto_caller()
-    taken_cards.clear()
-    card_owners.clear()
-    player_cartelas.clear()
-    called_numbers.clear()
-    remaining_numbers = list(range(1, 76))
-    random.shuffle(remaining_numbers)
-    round_started_at = None
-
-    if notify_owner and OWNER_ID and main_app:
-        buf = render_board_image()
-        try:
-            await main_app.bot.send_photo(
-                chat_id=OWNER_ID,
-                photo=buf,
-                caption="🔄 5 ደቂቃ አልቋል — ቦርዱ በራሱ ታድሶ አዲስ ጀምሯል።\n\n" + board_caption(),
-                reply_markup=owner_control_keyboard(),
-            )
-        except Exception:
-            pass
-
-
-async def auto_reset_worker() -> None:
-    try:
-        await asyncio.sleep(ROUND_SECONDS)
-        await perform_reset(notify_owner=True)
-    except asyncio.CancelledError:
-        return
-
-
-def ensure_round_timer() -> None:
-    global round_started_at, reset_task
-    if round_started_at is None:
-        round_started_at = time.time()
-    if reset_task is None or reset_task.done():
-        reset_task = asyncio.create_task(auto_reset_worker())
-
-
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎮 Happy Bingo ቦርድ ክፈት", web_app={"url": WEB_APP_URL})],
-        [InlineKeyboardButton("🎟 የኔን 5×5 ካርቴላ ስጠኝ", callback_data="get_cartela")],
+        [InlineKeyboardButton("🎮 PLAY | 10 ብር", web_app=WebAppInfo(url=url_10))],
+        [InlineKeyboardButton("Super Happy Bingo | 50 ብር", web_app=WebAppInfo(url=url_50))],
     ])
     await update.message.reply_text(
-        "እንኳን ወደ Happy Bingo በደህና መጡ። ቦርዱን ይክፈቱ ወይም የ5×5 ካርቴላዎን ይውሰዱ።",
+        "🕹️ *PLAY IN:*\nChoose a room to join the game:",
+        reply_markup=keyboard,
+        parse_mode="Markdown",
+    )
+
+
+async def cmd_balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    bal = get_balance(update.effective_user.id)
+    await update.message.reply_text(
+        f"💰 ጠቅላላ ሂሳብ : {bal['total_balance']:.2f} ETB\n"
+        f"────────────────────\n"
+        f"🎮 ለጨዋታ ብቻ : {bal['play_balance']:.2f} ETB\n"
+        f"+\n"
+        f"✅ የሚወጣ : {bal['withdrawable_balance']:.2f} ETB\n\n"
+        f"⚠️ ማሳሰቢያ : ማውጣት የሚችሉት በጨዋታ ያሸነፉትን ገንዘብ ብቻ ነው::"
+    )
+
+
+async def cmd_deposit(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    ensure_user(update.effective_user.id)
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("CBE BIRR", callback_data="dep_method_CBE BIRR"),
+        InlineKeyboardButton("TELE BIRR", callback_data="dep_method_TELE BIRR"),
+    ]])
+    await update.message.reply_text(
+        "💳 የማስገቢያ መንገድ ይምረጡ (Select Deposit Method)\n\n"
+        "እባክዎ ሂሳብ ለመሙላት የሚጠቀሙበትን መንገድ ይምረጡ:",
         reply_markup=keyboard,
     )
 
 
-async def play_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await start_cmd(update, context)
-
-
-async def cartela_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    card_no = 1
-    if context.args:
-        try:
-            card_no = max(1, min(TOTAL_CARDS, int(context.args[0])))
-        except ValueError:
-            pass
-    grid = player_cartelas.get(uid)
-    if not grid:
-        grid = generate_5x5_cartela(seed_num=uid + card_no)
-        player_cartelas[uid] = grid
-    buf = render_cartela_image(card_no, grid)
-    await update.message.reply_photo(photo=buf, caption=f"🎟 የእርስዎ 5×5 ካርቴላ #{card_no}")
-
-
-async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    bal = user_balances.get(uid, 0)
-    await update.message.reply_text(f"💰 የአሁኑ ቀሪ ሂሳብዎ: {bal} ብር")
-
-
-async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    amount = 10
-    if context.args:
-        try:
-            amount = max(1, int(context.args[0]))
-        except ValueError:
-            pass
-    user_balances[uid] = user_balances.get(uid, 0) + amount
-    await update.message.reply_text(f"✅ {amount} ብር ተመዝግቧል። ቀሪ ሂሳብ: {user_balances[uid]} ብር")
-
-
-async def withdraw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user = update.effective_user
-    req_id = uuid.uuid4().hex[:8]
-    amount = int(len(taken_cards) * STAKE_ETB * PRIZE_RATIO)
-    pending_withdrawals[req_id] = {
-        "user_id": user.id,
-        "name": user.first_name or "Player",
-        "amount": amount,
-    }
-    await update.message.reply_text(f"📤 የWithdraw ጥያቄ ተልኳል (መለያ: {req_id}፣ መጠን: {amount} ብር)።")
-    if OWNER_ID:
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("✅ ፍቃድ ስጥ", callback_data=f"wd_ok:{req_id}"),
-            InlineKeyboardButton("❌ ውድቅ አድርግ", callback_data=f"wd_no:{req_id}"),
-        ]])
-        await context.bot.send_message(
-            chat_id=OWNER_ID,
-            text=f"💳 Withdraw ጥያቄ\nተጫዋች: {user.first_name} ({user.id})\nመጠን: {amount} ብር",
-            reply_markup=kb,
+async def cmd_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    bal = get_balance(update.effective_user.id)
+    if bal["withdrawable_balance"] <= 0:
+        await update.message.reply_text(
+            "📥 *ገንዘብ ያውጡ (Withdraw Funds)*\n\n"
+            "❌ የሚወጣ ሂሳብ የለዎትም (0.00 ETB)። በጨዋታ ያሸነፉትን ገንዘብ ብቻ ነው ማውጣት የሚችሉት::",
+            parse_mode="Markdown",
         )
-
-
-async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    await update.message.reply_text(
-        f"📜 ታሪክ\nቀሪ ሂሳብ: {user_balances.get(uid, 0)} ብር\nየተያዙ ካርቴላዎች ብዛት: {len(taken_cards)}"
-    )
-
-
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "/start, /play - ቦርድ ክፈት\n/cartela [ቁጥር] - 5×5 ካርቴላ\n/balance - ሂሳብ\n/deposit [ብር] - ተቀማጭ\n/withdraw - ማውጣት\n/history - ታሪክ"
-    )
-
-
-async def board_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if OWNER_ID and update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("ይህ ትዕዛዝ ለባለቤቱ ብቻ ነው።")
         return
-    await update.message.reply_photo(
-        photo=render_board_image(),
-        caption=board_caption(),
-        reply_markup=owner_control_keyboard(),
+    context.user_data["state"] = "awaiting_withdraw_amount"
+    await update.message.reply_text(
+        f"📥 *ገንዘብ ያውጡ (Withdraw Funds)*\n"
+        f"የሚወጣ ሂሳብ፡ *{bal['withdrawable_balance']:.2f} ETB*\n\n"
+        f"እባክዎ የሚያወጡትን የገንዘብ መጠን ያስገቡ (Enter amount to withdraw):",
+        parse_mode="Markdown",
     )
 
 
-async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if OWNER_ID and update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("ይህ ትዕዛዝ ለባለቤቱ ብቻ ነው።")
+async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    sql = (
+        "SELECT tx_type, amount, status, created_at FROM transactions WHERE user_id = %s ORDER BY id DESC LIMIT 10"
+        if is_postgres()
+        else "SELECT tx_type, amount, status, created_at FROM transactions WHERE user_id = ? ORDER BY id DESC LIMIT 10"
+    )
+    with get_conn() as conn:
+        rows = conn.execute(sql, (user_id,)).fetchall()
+
+    today = datetime.now().strftime("%d/%m/%Y")
+    if not rows:
+        await update.message.reply_text(
+            f"📜 የክፍያ ታሪክ ({today})\n──────────────────────────\n🏜️ ምንም ታሪክ የለም::"
+        )
         return
-    global reset_task
-    if reset_task and not reset_task.done():
-        reset_task.cancel()
-    await perform_reset(notify_owner=False)
-    await update.message.reply_text("✅ ቦርዱ ተሰርዟል። አዲስ ዙር ዝግጁ ነው።")
+
+    lines = [f"📜 የክፍያ ታሪክ ({today})", "──────────────────────────"]
+    for r in rows:
+        lines.append(f"• {r['tx_type'].upper()} | {float(r['amount']):.2f} ETB | {r['status']} ({r['created_at']})")
+    await update.message.reply_text("\n".join(lines))
 
 
-async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def cmd_instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (
+        "ℹ️ የጨዋታ ህጎች (Game Rules)\n\n"
+        "ጨዋታውን ለማሸነፍ በተፈለገበት አንድ መስመር ወይም አራቱን ኮርነሮች ቀድሞ ማግኘት\n\n"
+        "```\n"
+        "  B I N G O\n"
+        "+-----------+\n"
+        "|✅✅✅✅✅| <- መስመር\n"
+        "|           |\n"
+        "|           |\n"
+        "|           |\n"
+        "+-----------+\n"
+        "  B I N G O\n"
+        "+-----------+\n"
+        "|✅       ✅| <- 4 ኮርነሮች\n"
+        "|           |\n"
+        "|           |\n"
+        "|✅       ✅|\n"
+        "+-----------+\n"
+        "```\n"
+        "💰 ከአንድ በላይ አሸናፊ ካለ ድርሻ ገንዘቡን ይከፋፈላሉ"
+    )
+    await update.message.reply_text(text, parse_mode="Markdown")
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
-    data = query.data or ""
-    uid = query.from_user.id
+    data = query.data
 
-    if data == "get_cartela":
-        grid = player_cartelas.get(uid)
-        if not grid:
-            grid = generate_5x5_cartela(seed_num=uid)
-            player_cartelas[uid] = grid
-        buf = render_cartela_image(uid % 1000 or 1, grid)
-        await query.message.reply_photo(photo=buf, caption="🎟 የእርስዎ 5×5 ካርቴላ")
+    if data.startswith("dep_method_"):
+        method = data.replace("dep_method_", "", 1)
+        context.user_data["state"] = "awaiting_dep_amount"
+        context.user_data["dep_method"] = method
+        await query.edit_message_text(
+            f"💳 *{method}* ተመርጧል።\n\nእባክዎ የሚሞሉትን የገንዘብ መጠን (በብር) ያስገቡ (ለምሳሌ፡ 100)፦",
+            parse_mode="Markdown",
+        )
         return
 
-    if OWNER_ID and uid != OWNER_ID:
-        return
-
-    if data == "owner_start_game":
-        ensure_round_timer()
-        await start_auto_caller()
-        await query.edit_message_caption(
-            caption="▶️ ጨዋታው ተጀምሯል — ቁጥር በራሱ እየተጠራ ነው።\n\n" + board_caption(),
-            reply_markup=owner_control_keyboard(),
-        )
-    elif data == "owner_stop_game":
-        await stop_auto_caller()
-        await query.edit_message_caption(
-            caption="⏹ ቁጥር መጥራት ተቋርጧል።\n\n" + board_caption(),
-            reply_markup=owner_control_keyboard(),
-        )
-    elif data == "owner_call_one":
-        global remaining_numbers
-        if not remaining_numbers:
-            remaining_numbers = [n for n in range(1, 76) if n not in called_numbers]
-            random.shuffle(remaining_numbers)
-        if remaining_numbers:
-            num = remaining_numbers.pop()
-            called_numbers.append(num)
-            await notify_players_call(num)
-        await query.edit_message_caption(
-            caption="📣 አንድ ቁጥር ተጠርቷል።\n\n" + board_caption(),
-            reply_markup=owner_control_keyboard(),
-        )
-    elif data == "owner_start_timer":
-        ensure_round_timer()
-        await query.edit_message_caption(
-            caption="⏱ የ5 ደቂቃ ቆጣሪ ተጀምሯል።\n\n" + board_caption(),
-            reply_markup=owner_control_keyboard(),
-        )
-    elif data == "owner_reset_now":
-        global reset_task
-        if reset_task and not reset_task.done():
-            reset_task.cancel()
-        await perform_reset(notify_owner=False)
-        await query.edit_message_caption(
-            caption="🗑 ቦርዱ ተሰርዟል።\n\n" + board_caption(),
-            reply_markup=owner_control_keyboard(),
-        )
-    elif data.startswith("wd_ok:"):
-        req_id = data.split(":", 1)[1]
-        req = pending_withdrawals.pop(req_id, None)
-        if req:
-            await context.bot.send_message(chat_id=req["user_id"], text=f"✅ {req['amount']} ብር ተፈቅዷል።")
-            await query.edit_message_text(f"✅ ተፈቅዷል ({req_id})")
-    elif data.startswith("wd_no:"):
-        req_id = data.split(":", 1)[1]
-        pending_withdrawals.pop(req_id, None)
-        await query.edit_message_text(f"❌ ውድቅ ተደርጓል ({req_id})")
-
-
-async def web_app_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    raw = update.effective_message.web_app_data.data
-    try:
-        payload = json.loads(raw)
-    except Exception:
-        return
-
-    msg_type = payload.get("type")
-    user = update.effective_user
-
-    if msg_type == "select_card":
-        card = int(payload.get("card", 0))
-        if card < 1 or card > TOTAL_CARDS:
+    if data.startswith(("adm_dep_ok_", "adm_dep_no_", "adm_wd_ok_", "adm_wd_no_")):
+        if query.from_user.id != ADMIN_ID:
+            await query.answer("ይህ አዝራር ለአድሚን ብቻ ነው።", show_alert=True)
             return
-        if card in taken_cards:
-            await update.effective_message.reply_text(f"⚠️ ካርቴላ #{card} ቀድሞ ተይዟል።")
+
+        parts = data.split("_")
+        decision = parts[2]
+        tx_id = int(parts[3])
+        approved = decision == "ok"
+        res = decide_transaction(tx_id, approved)
+
+        if not res["ok"]:
+            await query.edit_message_text(f"⚠️ ይህ ጥያቄ አልተሳካም ({res['reason']})።")
             return
-        taken_cards.add(card)
-        card_owners[card] = {"name": user.first_name, "id": user.id}
-        grid = generate_5x5_cartela(seed_num=card)
-        player_cartelas[user.id] = grid
-        ensure_round_timer()
 
-        buf = render_cartela_image(card, grid)
-        await update.effective_message.reply_photo(
-            photo=buf,
-            caption=f"✅ ካርቴላ #{card} ተመዝግቧል። (የ5 ደቂቃ ዙር ጀምሯል)",
+        status_label = "ጸድቋል ✅" if approved else "ውድቅ ተደርጓል ❌"
+        await query.edit_message_text(f"ትዕዛዝ #{tx_id} {status_label}")
+        await context.bot.send_message(
+            res["user_id"],
+            f"የ *{res['amount']:.2f} ETB* ({res['tx_type']}) ጥያቄዎ {status_label}።",
+            parse_mode="Markdown",
         )
-        if OWNER_ID:
-            await context.bot.send_message(
-                chat_id=OWNER_ID,
-                text=f"🎟 አዲስ ካርቴላ: #{card} በ {user.first_name} ({user.id}) | ጠቅላላ: {len(taken_cards)}",
-            )
 
-    elif msg_type == "user_withdraw_request":
-        amount = int(payload.get("amount", 0))
-        phone = str(payload.get("phone", "")).strip()
-        req_id = uuid.uuid4().hex[:8]
-        pending_withdrawals[req_id] = {"user_id": user.id, "amount": amount, "phone": phone}
-        await update.effective_message.reply_text(f"📤 Withdraw ጥያቄ ለባለቤቱ ተልኳል ({amount} ብር)።")
-        if OWNER_ID:
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    state = context.user_data.get("state")
+    text = (update.message.text or "").strip()
+    user_id = update.effective_user.id
+
+    if state == "awaiting_reg_name":
+        context.user_data["reg_name"] = text
+        context.user_data["state"] = "awaiting_reg_phone"
+        await update.message.reply_text("📱 እባክዎ የTelebirr ወይም CBE ስልክ ቁጥርዎን ያስገቡ፦")
+        return
+
+    if state == "awaiting_reg_phone":
+        name = context.user_data.get("reg_name", "")
+        ensure_user(user_id)
+        sql = (
+            "UPDATE users SET full_name = %s, phone = %s WHERE user_id = %s"
+            if is_postgres()
+            else "UPDATE users SET full_name = ?, phone = ? WHERE user_id = ?"
+        )
+        with get_conn() as conn:
+            conn.execute(sql, (name, text, user_id))
+            conn.commit()
+        context.user_data.clear()
+        await update.message.reply_text(f"✅ ምዝገባዎ ተጠናቋል!\nስም፦ {name}\nስልክ፦ {text}")
+        return
+
+    if state == "awaiting_dep_amount":
+        try:
+            amount = float(text)
+            if amount <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("⚠️ እባክዎ ትክክለኛ ቁጥር ያስገቡ (ለምሳሌ፡ 100)።")
+            return
+
+        method = context.user_data.get("dep_method", "TELE BIRR")
+        tx_id = add_tx(user_id, "deposit", amount, "pending", method=method)
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            f"⏳ የ *{amount:.2f} ETB* ({method}) ጥያቄዎ (#{tx_id}) ተልኳል። አድሚን ሲያጸድቀው ሂሳብዎ ይጨምራል።",
+            parse_mode="Markdown",
+        )
+        if ADMIN_ID:
             kb = InlineKeyboardMarkup([[
-                InlineKeyboardButton("✅ ፍቃድ ስጥ", callback_data=f"wd_ok:{req_id}"),
-                InlineKeyboardButton("❌ ውድቅ አድርግ", callback_data=f"wd_no:{req_id}"),
+                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"adm_dep_ok_{tx_id}"),
+                InlineKeyboardButton("❌ ውድቅ አድርግ", callback_data=f"adm_dep_no_{tx_id}"),
             ]])
             await context.bot.send_message(
-                chat_id=OWNER_ID,
-                text=f"💳 Withdraw\nስም: {user.first_name} ({user.id})\nስልክ: {phone}\nመጠን: {amount} ብር",
+                ADMIN_ID,
+                f"💳 *አዲስ የዲፖዚት ጥያቄ #{tx_id}*\nተጠቃሚ ID፦ `{user_id}`\nዘዴ፦ {method}\nመጠን፦ *{amount:.2f} ETB*",
                 reply_markup=kb,
+                parse_mode="Markdown",
             )
+        return
 
-
-async def post_init(application: Application) -> None:
-    global main_app
-    main_app = application
-
-    user_cmds = [
-        ("start", "Start Happy Bingo"),
-        ("play", "Play Bingo"),
-        ("cartela", "Get 5x5 cartela"),
-        ("balance", "Check balance"),
-        ("deposit", "Deposit money"),
-        ("withdraw", "Withdraw money"),
-        ("history", "Deposit & withdraw history"),
-        ("help", "Get help"),
-    ]
-    await application.bot.set_my_commands(user_cmds)
-
-    if OWNER_ID:
-        owner_cmds = user_cmds + [
-            ("board", "Owner 1-1000 board & controls"),
-            ("reset", "Reset board immediately"),
-        ]
+    if state == "awaiting_withdraw_amount":
         try:
-            await application.bot.set_my_commands(
-                owner_cmds,
-                scope={"type": "chat", "chat_id": OWNER_ID},
+            amount = float(text)
+            if amount <= 0:
+                raise ValueError
+        except ValueError:
+            await update.message.reply_text("⚠️ እባክዎ ትክክለኛ ቁጥር ያስገቡ።")
+            return
+
+        bal = get_balance(user_id)
+        if amount > bal["withdrawable_balance"]:
+            await update.message.reply_text(
+                f"❌ ማውጣት የሚችሉት ከፍተኛ መጠን *{bal['withdrawable_balance']:.2f} ETB* ብቻ ነው።",
+                parse_mode="Markdown",
             )
-        except Exception:
-            pass
+            return
+
+        user = get_user(user_id)
+        tx_id = add_tx(user_id, "withdraw", amount, "pending", method="PAYOUT")
+        context.user_data.clear()
+
+        await update.message.reply_text(
+            f"⏳ የ *{amount:.2f} ETB* የማውጣት ጥያቄዎ (#{tx_id}) ለአድሚን ተልኳል።",
+            parse_mode="Markdown",
+        )
+        if ADMIN_ID:
+            kb = InlineKeyboardMarkup([[
+                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"adm_wd_ok_{tx_id}"),
+                InlineKeyboardButton("❌ ውድቅ አድርግ", callback_data=f"adm_wd_no_{tx_id}"),
+            ]])
+            await context.bot.send_message(
+                ADMIN_ID,
+                f"📥 *አዲስ የማውጣት ጥያቄ #{tx_id}*\nተጠቃሚ ID፦ `{user_id}`\nስልክ፦ `{user['phone']}`\nመጠን፦ *{amount:.2f} ETB*",
+                reply_markup=kb,
+                parse_mode="Markdown",
+            )
 
 
-def main() -> None:
-    threading.Thread(target=start_web_server, daemon=True).start()
-
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing.")
+    init_db()
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
 
-    app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("play", play_cmd))
-    app.add_handler(CommandHandler("cartela", cartela_cmd))
-    app.add_handler(CommandHandler("balance", balance_cmd))
-    app.add_handler(CommandHandler("deposit", deposit_cmd))
-    app.add_handler(CommandHandler("withdraw", withdraw_cmd))
-    app.add_handler(CommandHandler("history", history_cmd))
-    app.add_handler(CommandHandler("help", help_cmd))
-    app.add_handler(CommandHandler("board", board_cmd))
-    app.add_handler(CommandHandler("reset", reset_cmd))
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("register", cmd_register))
+    app.add_handler(CommandHandler("play", cmd_play))
+    app.add_handler(CommandHandler("balance", cmd_balance))
+    app.add_handler(CommandHandler("deposit", cmd_deposit))
+    app.add_handler(CommandHandler("withdraw", cmd_withdraw))
+    app.add_handler(CommandHandler("history", cmd_history))
+    app.add_handler(CommandHandler("instructions", cmd_instructions))
 
-    app.add_handler(CallbackQueryHandler(callback_handler))
-    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, web_app_data_handler))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
 
     app.run_polling(drop_pending_updates=True)
 
