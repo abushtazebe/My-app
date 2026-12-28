@@ -32,8 +32,9 @@ GAME_URL = os.environ.get(
 ).strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = os.environ.get("DB_PATH", "happy_bingo.db")
-
-
+https://abushtazebe.github.io/my-apps/one_line_rule.png",
+INSTRUCTION_IMAGE_URL = os.environ.get(
+    "INSTRUCTION_IMAGE_URL",
 def is_postgres() -> bool:
     return bool(DATABASE_URL and psycopg is not None)
 
