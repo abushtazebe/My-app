@@ -6,7 +6,14 @@ import threading
 import uuid
 from flask import Flask
 from PIL import Image, ImageDraw
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -26,6 +33,8 @@ STAKE_ETB = 10
 taken_cards = set()
 card_owners = {}
 pending_withdrawals = {}
+user_balances = {}
+user_history = {}
 
 flask_app = Flask(__name__)
 
@@ -33,6 +42,14 @@ flask_app = Flask(__name__)
 @flask_app.route("/")
 def index():
     return "OK", 200
+
+
+def _add_history(user_id: int, entry: str) -> None:
+    user_history.setdefault(user_id, []).append(entry)
+
+
+def _get_balance(user_id: int) -> int:
+    return user_balances.get(user_id, 0)
 
 
 def render_board_image() -> io.BytesIO:
@@ -76,6 +93,26 @@ def board_caption() -> str:
     )
 
 
+async def post_init(app: Application) -> None:
+    user_commands = [
+        BotCommand("start", "Start Happy Bingo"),
+        BotCommand("play", "Play Bingo"),
+        BotCommand("balance", "Check balance"),
+        BotCommand("deposit", "Deposit money"),
+        BotCommand("withdraw", "Withdraw money"),
+        BotCommand("history", "Deposit & withdraw history"),
+        BotCommand("help", "Get help"),
+    ]
+    await app.bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+
+    if OWNER_ID:
+        owner_commands = user_commands + [
+            BotCommand("board", "View 1-1000 board (owner)"),
+            BotCommand("reset", "Reset round (owner)"),
+        ]
+        await app.bot.set_my_commands(owner_commands, scope=BotCommandScopeChat(chat_id=OWNER_ID))
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("Happy Bingo ቦርድ ክፈት", web_app={"url": WEB_APP_URL})]
@@ -83,6 +120,107 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "እንኳን ወደ Happy Bingo በደህና መጡ። ቦርዱን ለመክፈት ከታች ያለውን ቁልፍ ይጫኑ።",
         reply_markup=keyboard,
+    )
+
+
+async def play_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("ካርቴላ ምረጥ / ተጫወት", web_app={"url": WEB_APP_URL})]
+    ])
+    await update.message.reply_text("ጨዋታውን ለመጀመር ቁልፉን ይጫኑ።", reply_markup=keyboard)
+
+
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    bal = _get_balance(update.effective_user.id)
+    await update.message.reply_text(f"የአሁኑ ቀሪ ሂሳብዎ: {bal} ብር")
+
+
+async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (
+        "ገንዘብ ለማስገባት (Telebirr):\n"
+        "1. በMini App ውስጥ የመረጡትን ካርቴላ ያረጋግጡ።\n"
+        "2. መጠን ለመመዝገብ /deposit 10 ብለው ይላኩ (ለምሳሌ)።"
+    )
+    if context.args:
+        try:
+            amount = int(context.args[0])
+            if amount <= 0:
+                raise ValueError
+            uid = update.effective_user.id
+            user_balances[uid] = _get_balance(uid) + amount
+            _add_history(uid, f"Deposit +{amount} ብር")
+            text = f"{amount} ብር ተመዝግቧል። አዲስ ሂሳብ: {user_balances[uid]} ብር"
+        except ValueError:
+            text = "እባክዎ ትክክለኛ የቁጥር መጠን ያስገቡ (ምሳሌ: /deposit 10)።"
+    await update.message.reply_text(text)
+
+
+async def withdraw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    bal = _get_balance(uid)
+    if not context.args:
+        await update.message.reply_text(
+            f"ቀሪ ሂሳብዎ: {bal} ብር። ለማውጣት /withdraw 50 ብለው ይላኩ።"
+        )
+        return
+
+    try:
+        amount = int(context.args[0])
+        if amount <= 0 or amount > bal:
+            await update.message.reply_text("የሚወጣው መጠን ከቀሪ ሂሳብዎ መብለጥ የለበትም።")
+            return
+    except ValueError:
+        await update.message.reply_text("እባክዎ ትክክለኛ ቁጥር ያስገቡ (ምሳሌ: /withdraw 50)።")
+        return
+
+    req_id = uuid.uuid4().hex[:8]
+    user = update.effective_user
+    pending_withdrawals[req_id] = {
+        "requester_id": uid,
+        "amount": amount,
+        "name": user.full_name,
+        "player_id": str(uid),
+        "phone": "",
+        "status": "pending",
+    }
+    _add_history(uid, f"Withdraw request -{amount} ብር (pending)")
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("ፍቃድ ስጥ", callback_data=f"approve:{req_id}"),
+            InlineKeyboardButton("ውድቅ አድርግ", callback_data=f"reject:{req_id}"),
+        ]
+    ])
+    if OWNER_ID:
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=(
+                "አዲስ የWithdraw ጥያቄ\n"
+                f"ስም: {user.full_name} (ID: {uid})\n"
+                f"መጠን: {amount} ብር"
+            ),
+            reply_markup=keyboard,
+        )
+    await update.message.reply_text("የWithdraw ጥያቄዎ ለባለቤቱ ተልኳል።")
+
+
+async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    items = user_history.get(update.effective_user.id, [])
+    if not items:
+        await update.message.reply_text("እስካሁን ምንም የገቢ/ወጪ ታሪክ የለም።")
+        return
+    await update.message.reply_text("የገቢና ወጪ ታሪክ:\n" + "\n".join(f"• {x}" for x in items[-15:]))
+
+
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Happy Bingo እገዛ:\n"
+        "/start - ቦርድ መክፈቻ\n"
+        "/play - ጨዋታ ጀምር\n"
+        "/balance - ቀሪ ሂሳብ\n"
+        "/deposit [መጠን] - ገቢ መዝግብ\n"
+        "/withdraw [መጠን] - ወጪ ጠይቅ\n"
+        "/history - ታሪክ ተመልከት"
     )
 
 
@@ -153,6 +291,7 @@ async def handle_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE
             "phone": phone,
             "status": "pending",
         }
+        _add_history(user.id, f"MiniApp Withdraw -{amount} ብር (pending)")
 
         keyboard = InlineKeyboardMarkup([
             [
@@ -205,8 +344,14 @@ async def handle_approval_callback(update: Update, context: ContextTypes.DEFAULT
         await query.edit_message_text("ይህ ጥያቄ ቀድሞ ተወስኖበታል።")
         return
 
+    uid = record["requester_id"]
+    amt = int(record["amount"] or 0)
+
     if action == "approve":
         record["status"] = "approved"
+        if amt > 0 and _get_balance(uid) >= amt:
+            user_balances[uid] = _get_balance(uid) - amt
+        _add_history(uid, f"Withdraw approved -{amt} ብር")
         await query.edit_message_text(
             f"ፍቃድ ተሰጥቷል\n"
             f"ስም: {record['name']}\n"
@@ -215,11 +360,12 @@ async def handle_approval_callback(update: Update, context: ContextTypes.DEFAULT
             f"መጠን: {record['amount']} ብር"
         )
         await context.bot.send_message(
-            chat_id=record["requester_id"],
+            chat_id=uid,
             text=f"የWithdraw ጥያቄዎ ጸድቋል። መጠን: {record['amount']} ብር።",
         )
     else:
         record["status"] = "rejected"
+        _add_history(uid, f"Withdraw rejected {amt} ብር")
         await query.edit_message_text(
             f"ውድቅ ተደርጓል\n"
             f"ስም: {record['name']}\n"
@@ -228,7 +374,7 @@ async def handle_approval_callback(update: Update, context: ContextTypes.DEFAULT
             f"መጠን: {record['amount']} ብር"
         )
         await context.bot.send_message(
-            chat_id=record["requester_id"],
+            chat_id=uid,
             text="የWithdraw ጥያቄዎ ውድቅ ተደርጓል።",
         )
 
@@ -237,8 +383,14 @@ def main() -> None:
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("play", play_cmd))
+    app.add_handler(CommandHandler("balance", balance_cmd))
+    app.add_handler(CommandHandler("deposit", deposit_cmd))
+    app.add_handler(CommandHandler("withdraw", withdraw_cmd))
+    app.add_handler(CommandHandler("history", history_cmd))
+    app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("board", board_cmd))
     app.add_handler(CommandHandler("reset", reset_cmd))
     app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_web_app_data))
@@ -254,7 +406,3 @@ def _run_bot_in_background() -> None:
 
 
 threading.Thread(target=_run_bot_in_background, daemon=True).start()
-
-
-if __name__ == "__main__":
-    main()
