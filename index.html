@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="am">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Happy Bingo</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Arial, sans-serif;
+      background: #0b1120;
+      color: #f8fafc;
+      padding: 12px;
+    }
+    .top {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: #111827;
+      border: 1px solid #334155;
+      border-radius: 14px;
+      padding: 12px;
+      margin-bottom: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    }
+    .title-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 8px;
+    }
+    .title-row h2 {
+      margin: 0;
+      font-size: 17px;
+      letter-spacing: 0.2px;
+    }
+    .badge {
+      background: #1e293b;
+      color: #93c5fd;
+      border: 1px solid #334155;
+      border-radius: 999px;
+      padding: 3px 10px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .stats-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .stat-box {
+      background: #0f172a;
+      border: 1px solid #1e293b;
+      border-radius: 10px;
+      padding: 9px 10px;
+    }
+    .stat-label {
+      font-size: 12px;
+      color: #cbd5e1;
+      margin-bottom: 2px;
+    }
+    .stat-value {
+      font-size: 16px;
+      font-weight: 800;
+      color: #f8fafc;
+    }
+    .stat-value.prize {
+      color: #4ade80;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    button {
+      border: 0;
+      border-radius: 10px;
+      padding: 11px 12px;
+      font-weight: 800;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .btn-primary {
+      background: #22c55e;
+      color: #052e16;
+    }
+    .btn-warn {
+      background: #f59e0b;
+      color: #1f1300;
+    }
+    .selected-info {
+      margin-top: 8px;
+      font-size: 12px;
+      color: #e2e8f0;
+      text-align: center;
+      min-height: 18px;
+    }
+    .selected-info.taken-alert {
+      color: #f87171;
+      font-weight: 700;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 7px;
+    }
+    .card {
+      background: #f1f5f9;
+      color: #0f172a;
+      border-radius: 10px;
+      padding: 13px 4px;
+      text-align: center;
+      font-weight: 800;
+      font-size: 14px;
+      cursor: pointer;
+      user-select: none;
+      border: 2px solid transparent;
+    }
+    .card.selected {
+      border-color: #38bdf8;
+      background: #e0f2fe;
+      color: #0c4a6e;
+    }
+    .card.taken {
+      background: #1e293b;
+      color: #f87171;
+      border-color: #ef4444;
+      cursor: not-allowed;
+    }
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%) translateY(20px);
+      background: #dc2626;
+      color: #ffffff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 800;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 50;
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+    }
+    .toast.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+  </style>
+</head>
+<body>
+  <div class="top">
+    <div class="title-row">
+      <h2>Happy Bingo</h2>
+      <span class="badge">1–1000</span>
+    </div>
+    <div class="stats-bar">
+      <div class="stat-box">
+        <div class="stat-label" id="playersLabel">የሰው ብዛት (0)</div>
+        <div class="stat-value" id="playersValue">0</div>
+      </div>
+      <div class="stat-box">
+        <div class="stat-label">ሽልማቱ</div>
+        <div class="stat-value prize" id="prizeValue">0 ብር</div>
+      </div>
+    </div>
+    <div class="controls">
+      <button class="btn-primary" id="confirmBtn" type="button">ካርቴላ አረጋግጥ</button>
+      <button class="btn-warn" id="withdrawBtn" type="button">Withdraw ጠይቅ</button>
+    </div>
+    <div class="selected-info" id="selectedInfo">የተመረጠ ካርቴላ: የለም</div>
+  </div>
+
+  <div class="grid" id="grid"></div>
+  <div class="toast" id="toast">ተይዟል</div>
+
+  <script>
+    const TOTAL_CARDS = 1000;
+    const STAKE_ETB = 10;
+    const PRIZE_RATIO = 0.8;
+
+    const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    const user = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : {};
+    const playerId = String(user.id || "guest");
+
+    let selectedCard = null;
+    const takenCards = new Map();
+
+    const gridEl = document.getElementById("grid");
+    const playersLabelEl = document.getElementById("playersLabel");
+    const playersValueEl = document.getElementById("playersValue");
+    const prizeValueEl = document.getElementById("prizeValue");
+    const selectedInfoEl = document.getElementById("selectedInfo");
+    const toastEl = document.getElementById("toast");
+
+    let toastTimer = null;
+    function showTakenMessage(cardNum) {
+      const msg = `ካርቴላ #${cardNum} ተይዟል`;
+      selectedInfoEl.textContent = msg;
+      selectedInfoEl.classList.add("taken-alert");
+      toastEl.textContent = msg;
+      toastEl.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        toastEl.classList.remove("show");
+      }, 1800);
+    }
+
+    function getPrizeAmount(count) {
+      return Math.floor(count * STAKE_ETB * PRIZE_RATIO);
+    }
+
+    function updateStats() {
+      const count = takenCards.size;
+      const prize = getPrizeAmount(count);
+      playersLabelEl.textContent = `የሰው ብዛት (${count})`;
+      playersValueEl.textContent = String(count);
+      prizeValueEl.textContent = `${prize} ብር`;
+    }
+
+    function clearSelectionOutline() {
+      document.querySelectorAll(".card.selected").forEach((el) => {
+        el.classList.remove("selected");
+      });
+    }
+
+    for (let num = 1; num <= TOTAL_CARDS; num++) {
+      const el = document.createElement("div");
+      el.className = "card";
+      el.textContent = String(num);
+      el.dataset.card = String(num);
+
+      el.addEventListener("click", () => {
+        if (takenCards.has(num)) {
+          showTakenMessage(num);
+          return;
+        }
+        clearSelectionOutline();
+        selectedCard = num;
+        el.classList.add("selected");
+        selectedInfoEl.classList.remove("taken-alert");
+        selectedInfoEl.textContent = `የተመረጠ ካርቴላ: #${num}`;
+      });
+
+      gridEl.appendChild(el);
+    }
+
+    document.getElementById("confirmBtn").addEventListener("click", () => {
+      if (!selectedCard) {
+        selectedInfoEl.classList.remove("taken-alert");
+        selectedInfoEl.textContent = "መጀመሪያ ካርቴላ ቁጥር ይምረጡ";
+        return;
+      }
+      if (takenCards.has(selectedCard)) {
+        showTakenMessage(selectedCard);
+        return;
+      }
+
+      const cardToConfirm = selectedCard;
+      takenCards.set(cardToConfirm, playerId);
+
+      const cardEl = gridEl.querySelector(`.card[data-card="${cardToConfirm}"]`);
+      if (cardEl) {
+        cardEl.classList.remove("selected");
+        cardEl.classList.add("taken");
+      }
+
+      selectedCard = null;
+      selectedInfoEl.classList.remove("taken-alert");
+      selectedInfoEl.textContent = `ካርቴላ #${cardToConfirm} ተረጋግጧል (ተጨማሪ ካርቴላ መምረጥ ይችላሉ)`;
+      updateStats();
+
+      const payload = JSON.stringify({
+        type: "select_card",
+        card: cardToConfirm,
+        player_id: playerId
+      });
+
+      if (tg) {
+        tg.sendData(payload);
+      }
+    });
+
+    document.getElementById("withdrawBtn").addEventListener("click", () => {
+      const phone = prompt("የTelebirr ስልክ ቁጥር ያስገቡ:");
+      if (!phone || !phone.trim()) return;
+
+      const amount = getPrizeAmount(takenCards.size);
+      const payload = JSON.stringify({
+        type: "user_withdraw_request",
+        amount,
+        name: user.first_name || "Player",
+        player_id: playerId,
+        phone: phone.trim()
+      });
+
+      if (tg) {
+        tg.sendData(payload);
+      }
+    });
+
+    updateStats();
+  </script>
+</body>
+</html>
