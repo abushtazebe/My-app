@@ -2,14 +2,10 @@ import asyncio
 import io
 import json
 import os
-import threading
+import time
 import uuid
-from flask import Flask
 from PIL import Image, ImageDraw
 from telegram import (
-    BotCommand,
-    BotCommandScopeChat,
-    BotCommandScopeDefault,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Update,
@@ -25,39 +21,32 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE")
 OWNER_ID = int(os.getenv("OWNER_ID", "0"))
-WEB_APP_URL = "https://abushtazebe.github.io/My-app/"
+WEB_APP_URL = os.getenv("WEB_APP_URL", "https://abushtazebe.github.io/my-apps/")
 
 TOTAL_CARDS = 1000
 STAKE_ETB = 10
+PRIZE_RATIO = 0.8
+ROUND_SECONDS = 300  # 5 ደቂቃ
 
-taken_cards = set()
-card_owners = {}
-pending_withdrawals = {}
-user_balances = {}
-user_history = {}
-
-flask_app = Flask(__name__)
-
-
-@flask_app.route("/")
-def index():
-    return "OK", 200
-
-
-def _add_history(user_id: int, entry: str) -> None:
-    user_history.setdefault(user_id, []).append(entry)
-
-
-def _get_balance(user_id: int) -> int:
-    return user_balances.get(user_id, 0)
+taken_cards: set[int] = set()
+card_owners: dict[int, dict] = {}
+pending_withdrawals: dict[str, dict] = {}
+user_balances: dict[int, int] = {}
+round_started_at: float | None = None
+reset_task: asyncio.Task | None = None
+main_app: Application | None = None
 
 
 def render_board_image() -> io.BytesIO:
-    cols = 40
-    rows = 25
-    cell = 22
-    pad = 2
-    img = Image.new("RGB", (cols * (cell + pad) + pad, rows * (cell + pad) + pad), "#1e293b")
+    """20x50 ቁመታዊ፣ ለሞባይል ግልጽ የ1-1000 ቦርድ ምስል"""
+    cols = 20
+    rows = 50
+    cell = 28
+    pad = 3
+    w = cols * (cell + pad) + pad
+    h = rows * (cell + pad) + pad
+
+    img = Image.new("RGB", (w, h), "#0b1120")
     draw = ImageDraw.Draw(img)
 
     for num in range(1, TOTAL_CARDS + 1):
@@ -70,11 +59,13 @@ def render_board_image() -> io.BytesIO:
         y1 = y0 + cell
 
         is_taken = num in taken_cards
-        fill = "#050505" if is_taken else "#f8fafc"
-        text_color = "#e2e8f0" if is_taken else "#0f172a"
-        draw.rectangle([x0, y0, x1, y1], fill=fill)
+        fill = "#dc2626" if is_taken else "#1e293b"
+        outline = "#f87171" if is_taken else "#475569"
+        text_color = "#ffffff" if is_taken else "#e2e8f0"
+
+        draw.rounded_rectangle([x0, y0, x1, y1], radius=4, fill=fill, outline=outline, width=1)
         label = str(num) if num <= 999 else "1K"
-        draw.text((x0 + 3, y0 + 5), label, fill=text_color)
+        draw.text((x0 + 5, y0 + 8), label, fill=text_color)
 
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -84,39 +75,58 @@ def render_board_image() -> io.BytesIO:
 
 def board_caption() -> str:
     count = len(taken_cards)
-    winner_80 = int(count * STAKE_ETB * 0.8)
+    prize = int(count * STAKE_ETB * PRIZE_RATIO)
+    rem_text = ""
+    if round_started_at is not None:
+        rem = max(0, int(ROUND_SECONDS - (time.time() - round_started_at)))
+        rem_text = f"\n⏳ ቀሪ ጊዜ: {rem // 60}:{rem % 60:02d}"
     return (
-        f"Happy Bingo ቦርድ (1-1000)\n"
-        f"የገባ ሰው ብዛት: {count}\n"
-        f"የአሸናፊ ሽልማት (80%): {winner_80} ብር\n"
-        f"ጥቁር = የተመረጠ | ነጭ = ክፍት"
+        f"🎮 Happy Bingo ቦርድ (1–1000)\n"
+        f"👥 የሰው ብዛት: {count}\n"
+        f"🏆 ሽልማቱ: {prize} ብር"
+        f"{rem_text}\n"
+        f"🟥 የተያዘ | ⬛ ክፍት"
     )
 
 
-async def post_init(app: Application) -> None:
-    user_commands = [
-        BotCommand("start", "Start Happy Bingo"),
-        BotCommand("play", "Play Bingo"),
-        BotCommand("balance", "Check balance"),
-        BotCommand("deposit", "Deposit money"),
-        BotCommand("withdraw", "Withdraw money"),
-        BotCommand("history", "Deposit & withdraw history"),
-        BotCommand("help", "Get help"),
-    ]
-    await app.bot.set_my_commands(user_commands, scope=BotCommandScopeDefault())
+async def perform_reset(notify_owner: bool = True) -> None:
+    global round_started_at
+    taken_cards.clear()
+    card_owners.clear()
+    round_started_at = None
 
-    if OWNER_ID:
-        owner_commands = user_commands + [
-            BotCommand("board", "View 1-1000 board (owner)"),
-            BotCommand("reset", "Reset round (owner)"),
-        ]
-        await app.bot.set_my_commands(owner_commands, scope=BotCommandScopeChat(chat_id=OWNER_ID))
+    if notify_owner and OWNER_ID and main_app:
+        buf = render_board_image()
+        try:
+            await main_app.bot.send_photo(
+                chat_id=OWNER_ID,
+                photo=buf,
+                caption="🔄 5 ደቂቃ አልቋል — ቦርዱ በራሱ ታድሶ አዲስ ጀምሯል።\n\n" + board_caption(),
+            )
+        except Exception:
+            pass
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Happy Bingo ቦርድ ክፈት", web_app={"url": WEB_APP_URL})]
-    ])
+async def auto_reset_worker() -> None:
+    try:
+        await asyncio.sleep(ROUND_SECONDS)
+        await perform_reset(notify_owner=True)
+    except asyncio.CancelledError:
+        return
+
+
+def ensure_round_timer() -> None:
+    global round_started_at, reset_task
+    if round_started_at is None:
+        round_started_at = time.time()
+    if reset_task is None or reset_task.done():
+        reset_task = asyncio.create_task(auto_reset_worker())
+
+
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("🎮 Happy Bingo ቦርድ ክፈት", web_app={"url": WEB_APP_URL})]]
+    )
     await update.message.reply_text(
         "እንኳን ወደ Happy Bingo በደህና መጡ። ቦርዱን ለመክፈት ከታች ያለውን ቁልፍ ይጫኑ።",
         reply_markup=keyboard,
@@ -124,267 +134,194 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def play_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("ካርቴላ ምረጥ / ተጫወት", web_app={"url": WEB_APP_URL})]
-    ])
-    await update.message.reply_text("ጨዋታውን ለመጀመር ቁልፉን ይጫኑ።", reply_markup=keyboard)
+    await start_cmd(update, context)
 
 
 async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    bal = _get_balance(update.effective_user.id)
-    await update.message.reply_text(f"የአሁኑ ቀሪ ሂሳብዎ: {bal} ብር")
+    uid = update.effective_user.id
+    bal = user_balances.get(uid, 0)
+    await update.message.reply_text(f"💰 የአሁኑ ቀሪ ሂሳብዎ: {bal} ብር")
 
 
 async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    text = (
-        "ገንዘብ ለማስገባት (Telebirr):\n"
-        "1. በMini App ውስጥ የመረጡትን ካርቴላ ያረጋግጡ።\n"
-        "2. መጠን ለመመዝገብ /deposit 10 ብለው ይላኩ (ለምሳሌ)።"
-    )
+    uid = update.effective_user.id
+    amount = 10
     if context.args:
         try:
-            amount = int(context.args[0])
-            if amount <= 0:
-                raise ValueError
-            uid = update.effective_user.id
-            user_balances[uid] = _get_balance(uid) + amount
-            _add_history(uid, f"Deposit +{amount} ብር")
-            text = f"{amount} ብር ተመዝግቧል። አዲስ ሂሳብ: {user_balances[uid]} ብር"
+            amount = max(1, int(context.args[0]))
         except ValueError:
-            text = "እባክዎ ትክክለኛ የቁጥር መጠን ያስገቡ (ምሳሌ: /deposit 10)።"
-    await update.message.reply_text(text)
+            pass
+    user_balances[uid] = user_balances.get(uid, 0) + amount
+    await update.message.reply_text(f"✅ {amount} ብር ተመዝግቧል። ቀሪ ሂሳብ: {user_balances[uid]} ብር")
 
 
 async def withdraw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    uid = update.effective_user.id
-    bal = _get_balance(uid)
-    if not context.args:
-        await update.message.reply_text(
-            f"ቀሪ ሂሳብዎ: {bal} ብር። ለማውጣት /withdraw 50 ብለው ይላኩ።"
-        )
-        return
-
-    try:
-        amount = int(context.args[0])
-        if amount <= 0 or amount > bal:
-            await update.message.reply_text("የሚወጣው መጠን ከቀሪ ሂሳብዎ መብለጥ የለበትም።")
-            return
-    except ValueError:
-        await update.message.reply_text("እባክዎ ትክክለኛ ቁጥር ያስገቡ (ምሳሌ: /withdraw 50)።")
-        return
-
-    req_id = uuid.uuid4().hex[:8]
     user = update.effective_user
+    req_id = uuid.uuid4().hex[:8]
+    amount = int(len(taken_cards) * STAKE_ETB * PRIZE_RATIO)
     pending_withdrawals[req_id] = {
-        "requester_id": uid,
+        "user_id": user.id,
+        "name": user.first_name or "Player",
         "amount": amount,
-        "name": user.full_name,
-        "player_id": str(uid),
-        "phone": "",
-        "status": "pending",
     }
-    _add_history(uid, f"Withdraw request -{amount} ብር (pending)")
-
-    keyboard = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("ፍቃድ ስጥ", callback_data=f"approve:{req_id}"),
-            InlineKeyboardButton("ውድቅ አድርግ", callback_data=f"reject:{req_id}"),
-        ]
-    ])
+    await update.message.reply_text(f"📤 የWithdraw ጥያቄ ተልኳል (መለያ: {req_id}፣ መጠን: {amount} ብር)።")
     if OWNER_ID:
+        kb = InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("✅ ፍቃድ ስጥ", callback_data=f"wd_ok:{req_id}"),
+                InlineKeyboardButton("❌ ውድቅ አድርግ", callback_data=f"wd_no:{req_id}"),
+            ]]
+        )
         await context.bot.send_message(
             chat_id=OWNER_ID,
-            text=(
-                "አዲስ የWithdraw ጥያቄ\n"
-                f"ስም: {user.full_name} (ID: {uid})\n"
-                f"መጠን: {amount} ብር"
-            ),
-            reply_markup=keyboard,
+            text=f"💳 Withdraw ጥያቄ\nተጫዋች: {user.first_name} ({user.id})\nመጠን: {amount} ብር",
+            reply_markup=kb,
         )
-    await update.message.reply_text("የWithdraw ጥያቄዎ ለባለቤቱ ተልኳል።")
 
 
 async def history_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    items = user_history.get(update.effective_user.id, [])
-    if not items:
-        await update.message.reply_text("እስካሁን ምንም የገቢ/ወጪ ታሪክ የለም።")
-        return
-    await update.message.reply_text("የገቢና ወጪ ታሪክ:\n" + "\n".join(f"• {x}" for x in items[-15:]))
+    uid = update.effective_user.id
+    await update.message.reply_text(
+        f"📜 ታሪክ\nቀሪ ሂሳብ: {user_balances.get(uid, 0)} ብር\nየተያዙ ካርቴላዎች ብዛት: {len(taken_cards)}"
+    )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
-        "Happy Bingo እገዛ:\n"
-        "/start - ቦርድ መክፈቻ\n"
-        "/play - ጨዋታ ጀምር\n"
-        "/balance - ቀሪ ሂሳብ\n"
-        "/deposit [መጠን] - ገቢ መዝግብ\n"
-        "/withdraw [መጠን] - ወጪ ጠይቅ\n"
-        "/history - ታሪክ ተመልከት"
+        "/start, /play - ቦርድ ክፈት\n/balance - ሂሳብ\n/deposit [ብር] - ተቀማጭ\n/withdraw - ማውጣት\n/history - ታሪክ"
     )
 
 
 async def board_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if OWNER_ID and update.effective_user.id != OWNER_ID:
-        await update.message.reply_text("ሙሉ ቦርድ ማየት የሚችለው ባለቤቱ ብቻ ነው።")
+        await update.message.reply_text("ይህ ትዕዛዝ ለባለቤቱ ብቻ ነው።")
         return
-    await update.message.reply_photo(photo=render_board_image(), caption=board_caption())
+    kb = InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("🔄 5 ደቂቃ ቆጣሪ ጀምር", callback_data="owner_start_timer"),
+            InlineKeyboardButton("🗑 አሁኑኑ Reset አድርግ", callback_data="owner_reset_now"),
+        ]]
+    )
+    await update.message.reply_photo(photo=render_board_image(), caption=board_caption(), reply_markup=kb)
 
 
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if OWNER_ID and update.effective_user.id != OWNER_ID:
         await update.message.reply_text("ይህ ትዕዛዝ ለባለቤቱ ብቻ ነው።")
         return
-    taken_cards.clear()
-    card_owners.clear()
-    pending_withdrawals.clear()
-    await update.message.reply_text("አዲስ ዙር ተጀምሯል — ቦርዱ ተጸድቷል።")
+    global reset_task
+    if reset_task and not reset_task.done():
+        reset_task.cancel()
+    await perform_reset(notify_owner=False)
+    await update.message.reply_text("✅ ቦርዱ ተሰርዟል። አዲስ ዙር ዝግጁ ነው።")
 
 
-async def handle_web_app_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    raw = update.effective_message.web_app_data.data
-    user = update.effective_user
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        await update.effective_message.reply_text("የተላከው መረጃ ትክክል አይደለም።")
-        return
-
-    msg_type = data.get("type") or data.get("event")
-
-    if msg_type == "select_card":
-        card = int(data.get("card", 0))
-        if 1 <= card <= TOTAL_CARDS:
-            taken_cards.add(card)
-            card_owners[card] = {"name": user.full_name, "id": user.id}
-
-        await update.effective_message.reply_text(f"ካርቴላ #{card} ተመርጧል።")
-
-        if OWNER_ID:
-            count = len(taken_cards)
-            winner_80 = int(count * STAKE_ETB * 0.8)
-            await context.bot.send_message(
-                chat_id=OWNER_ID,
-                text=(
-                    f"አዲስ ካርቴላ ተመረጠ: #{card}\n"
-                    f"ተጫዋች: {user.full_name} (ID: {user.id})\n"
-                    f"የገባ ሰው ብዛት: {count}\n"
-                    f"የአሸናፊ ሽልማት (80%): {winner_80} ብር\n"
-                    f"ሙሉ ቦርድ ለማየት /board ይላኩ።"
-                ),
-            )
-        return
-
-    if msg_type == "user_withdraw_request":
-        req_id = uuid.uuid4().hex[:8]
-        amount = data.get("amount", 0)
-        name = data.get("name", user.full_name)
-        player_id = data.get("player_id", str(user.id))
-        phone = data.get("phone", "")
-
-        pending_withdrawals[req_id] = {
-            "requester_id": user.id,
-            "amount": amount,
-            "name": name,
-            "player_id": player_id,
-            "phone": phone,
-            "status": "pending",
-        }
-        _add_history(user.id, f"MiniApp Withdraw -{amount} ብር (pending)")
-
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton("ፍቃድ ስጥ", callback_data=f"approve:{req_id}"),
-                InlineKeyboardButton("ውድቅ አድርግ", callback_data=f"reject:{req_id}"),
-            ]
-        ])
-
-        if OWNER_ID:
-            await context.bot.send_message(
-                chat_id=OWNER_ID,
-                text=(
-                    "አዲስ የተጠቃሚ Withdraw የፍቃድ ጥያቄ\n"
-                    f"ስም: {name}\n"
-                    f"ID ቁጥር: {player_id}\n"
-                    f"Telebirr: {phone}\n"
-                    f"መጠን (80%): {amount} ብር"
-                ),
-                reply_markup=keyboard,
-            )
-
-        await update.effective_message.reply_text(
-            "የWithdraw ጥያቄዎ ለባለቤቱ ተልኳል። ፍቃድ እስኪሰጥ ይጠብቁ።"
-        )
-        return
-
-    if msg_type == "owner_withdraw":
-        if user.id != OWNER_ID:
-            await update.effective_message.reply_text("ይህ አማራጭ ለባለቤቱ ብቻ ነው።")
-            return
-        amount = data.get("amount", 0)
-        phone = data.get("phone", "")
-        await update.effective_message.reply_text(
-            f"የባለቤት Withdraw ተመዝግቧል።\nTelebirr: {phone}\nመጠን: {amount} ብር"
-        )
-
-
-async def handle_approval_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    data = query.data or ""
 
-    if query.from_user.id != OWNER_ID:
-        await query.edit_message_text("ይህን ውሳኔ መስጠት የሚችለው ባለቤቱ ብቻ ነው።")
+    if data == "owner_start_timer" and query.from_user.id == OWNER_ID:
+        ensure_round_timer()
+        await query.edit_message_caption(caption="⏱ የ5 ደቂቃ ቆጣሪ ተጀምሯል።\n\n" + board_caption())
+    elif data == "owner_reset_now" and query.from_user.id == OWNER_ID:
+        global reset_task
+        if reset_task and not reset_task.done():
+            reset_task.cancel()
+        await perform_reset(notify_owner=False)
+        await query.edit_message_caption(caption="🗑 ቦርዱ ተሰርዟል።\n\n" + board_caption())
+    elif data.startswith("wd_ok:") and query.from_user.id == OWNER_ID:
+        req_id = data.split(":", 1)[1]
+        req = pending_withdrawals.pop(req_id, None)
+        if req:
+            await context.bot.send_message(chat_id=req["user_id"], text=f"✅ {req['amount']} ብር ተፈቅዷል።")
+            await query.edit_message_text(f"✅ ተፈቅዷል ({req_id})")
+    elif data.startswith("wd_no:") and query.from_user.id == OWNER_ID:
+        req_id = data.split(":", 1)[1]
+        pending_withdrawals.pop(req_id, None)
+        await query.edit_message_text(f"❌ ውድቅ ተደርጓል ({req_id})")
+
+
+async def web_app_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    raw = update.effective_message.web_app_data.data
+    try:
+        payload = json.loads(raw)
+    except Exception:
         return
 
-    action, req_id = query.data.split(":", 1)
-    record = pending_withdrawals.get(req_id)
+    msg_type = payload.get("type")
+    user = update.effective_user
 
-    if not record or record["status"] != "pending":
-        await query.edit_message_text("ይህ ጥያቄ ቀድሞ ተወስኖበታል።")
-        return
+    if msg_type == "select_card":
+        card = int(payload.get("card", 0))
+        if card < 1 or card > TOTAL_CARDS:
+            return
+        if card in taken_cards:
+            await update.effective_message.reply_text(f"⚠️ ካርቴላ #{card} ቀድሞ ተይዟል።")
+            return
+        taken_cards.add(card)
+        card_owners[card] = {"name": user.first_name, "id": user.id}
+        ensure_round_timer()
+        await update.effective_message.reply_text(f"✅ ካርቴላ #{card} ተመዝግቧል። (የ5 ደቂቃ ዙር ጀምሯል)")
+        if OWNER_ID:
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"🎟 አዲስ ካርቴላ: #{card} በ {user.first_name} ({user.id}) | ጠቅላላ: {len(taken_cards)}",
+            )
 
-    uid = record["requester_id"]
-    amt = int(record["amount"] or 0)
+    elif msg_type == "user_withdraw_request":
+        amount = int(payload.get("amount", 0))
+        phone = str(payload.get("phone", "")).strip()
+        req_id = uuid.uuid4().hex[:8]
+        pending_withdrawals[req_id] = {"user_id": user.id, "amount": amount, "phone": phone}
+        await update.effective_message.reply_text(f"📤 Withdraw ጥያቄ ለባለቤቱ ተልኳል ({amount} ብር)።")
+        if OWNER_ID:
+            kb = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton("✅ ፍቃድ ስጥ", callback_data=f"wd_ok:{req_id}"),
+                    InlineKeyboardButton("❌ ውድቅ አድርግ", callback_data=f"wd_no:{req_id}"),
+                ]]
+            )
+            await context.bot.send_message(
+                chat_id=OWNER_ID,
+                text=f"💳 Withdraw\nስም: {user.first_name} ({user.id})\nስልክ: {phone}\nመጠን: {amount} ብር",
+                reply_markup=kb,
+            )
 
-    if action == "approve":
-        record["status"] = "approved"
-        if amt > 0 and _get_balance(uid) >= amt:
-            user_balances[uid] = _get_balance(uid) - amt
-        _add_history(uid, f"Withdraw approved -{amt} ብር")
-        await query.edit_message_text(
-            f"ፍቃድ ተሰጥቷል\n"
-            f"ስም: {record['name']}\n"
-            f"ID ቁጥር: {record['player_id']}\n"
-            f"Telebirr: {record['phone']}\n"
-            f"መጠን: {record['amount']} ብር"
-        )
-        await context.bot.send_message(
-            chat_id=uid,
-            text=f"የWithdraw ጥያቄዎ ጸድቋል። መጠን: {record['amount']} ብር።",
-        )
-    else:
-        record["status"] = "rejected"
-        _add_history(uid, f"Withdraw rejected {amt} ብር")
-        await query.edit_message_text(
-            f"ውድቅ ተደርጓል\n"
-            f"ስም: {record['name']}\n"
-            f"ID ቁጥር: {record['player_id']}\n"
-            f"Telebirr: {record['phone']}\n"
-            f"መጠን: {record['amount']} ብር"
-        )
-        await context.bot.send_message(
-            chat_id=uid,
-            text="የWithdraw ጥያቄዎ ውድቅ ተደርጓል።",
-        )
+
+async def post_init(application: Application) -> None:
+    global main_app
+    main_app = application
+
+    user_cmds = [
+        ("start", "Start Happy Bingo"),
+        ("play", "Play Bingo"),
+        ("balance", "Check balance"),
+        ("deposit", "Deposit money"),
+        ("withdraw", "Withdraw money"),
+        ("history", "Deposit & withdraw history"),
+        ("help", "Get help"),
+    ]
+    await application.bot.set_my_commands(user_cmds)
+
+    if OWNER_ID:
+        owner_cmds = user_cmds + [
+            ("board", "Owner 1-1000 board & timer"),
+            ("reset", "Reset board immediately"),
+        ]
+        try:
+            await application.bot.set_my_commands(
+                owner_cmds,
+                scope={"type": "chat", "chat_id": OWNER_ID},
+            )
+        except Exception:
+            pass
 
 
 def main() -> None:
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-
     app = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-    app.add_handler(CommandHandler("start", start))
+
+    app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("play", play_cmd))
     app.add_handler(CommandHandler("balance", balance_cmd))
     app.add_handler(CommandHandler("deposit", deposit_cmd))
@@ -393,16 +330,12 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("board", board_cmd))
     app.add_handler(CommandHandler("reset", reset_cmd))
-    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, handle_web_app_data))
-    app.add_handler(CallbackQueryHandler(handle_approval_callback, pattern=r"^(approve|reject):"))
-    app.run_polling(stop_signals=None)
+
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.add_handler(MessageHandler(filters.StatusUpdate.WEB_APP_DATA, web_app_data_handler))
+
+    app.run_polling(drop_pending_updates=True)
 
 
-def _run_bot_in_background() -> None:
-    try:
-        main()
-    except Exception as exc:
-        print(f"Bot polling stopped: {exc}")
-
-
-threading.Thread(target=_run_bot_in_background, daemon=True).start()
+if __name__ == "__main__":
+    main()
