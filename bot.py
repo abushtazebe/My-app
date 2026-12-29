@@ -30,16 +30,16 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 GAME_URL = os.environ.get(
-    "GAME_URL", "https://abushtazebe.github.io/my-apps/happy_bingo.html"
+    "GAME_URL", "https://abushtazebe.github.io/My-app/"
 ).strip()
 INSTRUCTION_IMAGE_URL = os.environ.get(
     "INSTRUCTION_IMAGE_URL",
-    "https://abushtazebe.github.io/my-apps/one_line_rule.png",
+    "https://abushtazebe.github.io/My-app/full_zig_rule.png",
 ).strip()
 TELEBIRR_NAME = os.environ.get("TELEBIRR_NAME", "").strip()
 TELEBIRR_PHONE = os.environ.get("TELEBIRR_PHONE", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
-DB_PATH = os.environ.get("DB_PATH", "happy_bingo.db")
+DB_PATH = os.environ.get("DB_PATH", "fast_bingo.db")
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -285,7 +285,7 @@ async def post_init(app: Application):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(update.effective_user.id)
     await update.message.reply_text(
-        "🎉 *እንኳን ወደ Happy Bingo በደህና መጡ!*\n\n"
+        "🎉 *እንኳን ወደ Fast Bingo በደህና መጡ!*\n\n"
         "ከታች ያለውን *Menu* በመንካት 7ቱን አማራጮች ይጠቀሙ።",
         parse_mode="Markdown",
     )
@@ -310,7 +310,7 @@ async def cmd_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎮 PLAY | 10 ብር", web_app=WebAppInfo(url=url_10))],
-        [InlineKeyboardButton("Super Happy Bingo | 50 ብር", web_app=WebAppInfo(url=url_50))],
+        [InlineKeyboardButton("Super Fast Bingo | 50 ብር", web_app=WebAppInfo(url=url_50))],
     ])
     await update.message.reply_text(
         "🕹️ *PLAY IN:*\nChoose a room to join the game:",
@@ -397,7 +397,7 @@ async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_instructions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     caption = (
         "ℹ️ የጨዋታ ህጎች (Game Rules)\n\n"
-        "ጨዋታውን ለማሸነፍ በተፈለገበት አንድ መስመር ቀድሞ ማግኘት\n"
+        "ጨዋታውን ለማሸነፍ ሙሉ ዚግ (Full Zig) ቀድሞ ማግኘት\n"
         "💰 ከአንድ በላይ አሸናፊ ካለ ድርሻ ገንዘቡን ይከፋፈላሉ"
     )
     if INSTRUCTION_IMAGE_URL:
