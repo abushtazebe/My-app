@@ -41,6 +41,9 @@ TELEBIRR_PHONE = os.environ.get("TELEBIRR_PHONE", "").strip()
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 DB_PATH = os.environ.get("DB_PATH", "fast_bingo.db")
 
+PRIZE_SHARE = 0.80
+OWNER_SHARE = 0.20
+
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
@@ -103,6 +106,17 @@ def init_db():
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS round_winners (
+                    round_id TEXT PRIMARY KEY,
+                    winner_user_id BIGINT NOT NULL,
+                    prize_amount DOUBLE PRECISION NOT NULL,
+                    owner_share DOUBLE PRECISION NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
         else:
             conn.execute(
                 """
@@ -125,6 +139,17 @@ def init_db():
                     amount REAL NOT NULL,
                     status TEXT NOT NULL,
                     note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS round_winners (
+                    round_id TEXT PRIMARY KEY,
+                    winner_user_id INTEGER NOT NULL,
+                    prize_amount REAL NOT NULL,
+                    owner_share REAL NOT NULL,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -196,6 +221,139 @@ def add_tx(
             tx_id = int(cur.lastrowid)
         conn.commit()
         return tx_id
+
+
+def deduct_stake(user_id: int, stake: float) -> bool:
+    if stake <= 0:
+        return False
+    with get_conn() as conn:
+        user = get_user(user_id)
+        play_bal = float(user["play_balance"])
+        win_bal = float(user["withdrawable_balance"])
+        if play_bal + win_bal < stake:
+            return False
+
+        from_play = min(play_bal, stake)
+        remaining = stake - from_play
+        from_win = min(win_bal, remaining)
+
+        upd = (
+            """
+            UPDATE users
+            SET play_balance = play_balance - %s,
+                withdrawable_balance = withdrawable_balance - %s
+            WHERE user_id = %s
+            """
+            if is_postgres()
+            else """
+            UPDATE users
+            SET play_balance = play_balance - ?,
+                withdrawable_balance = withdrawable_balance - ?
+            WHERE user_id = ?
+            """
+        )
+        conn.execute(upd, (from_play, from_win, user_id))
+        conn.commit()
+    add_tx(user_id, "stake", stake, "approved", method="GAME", note=f"room_{stake}")
+    return True
+
+
+def record_real_winner(
+    round_id: str,
+    winner_user_id: int,
+    total_pot: float,
+    called_numbers: list[int],
+    cartela_numbers: list[int],
+    winning_pattern: set[int],
+) -> dict:
+    """
+    እውነተኛ አሸናፊ (Real Winner) ማረጋገጫ፦
+    1) የውሸት አሸናፊ (false winner) ሙሉ በሙሉ ይከለከላል።
+    2) በ round_id መሠረት በአንድ ዙር አንድ ጊዜ ብቻ ይመዘገባል (ድግግሞሽ የለም)።
+    3) ሁሉም የአሸናፊ ቁጥሮች በተጠሩ ቁጥሮች ውስጥ መኖራቸውን ያረጋግጣል።
+    4) 80% ሽልማት ለአሸናፊው withdrawable_balance፣ 20% ለባለቤት ይመዘገባል።
+    """
+    called_set = set(called_numbers)
+    cartela_set = set(cartela_numbers)
+    if not winning_pattern or not winning_pattern.issubset(cartela_set):
+        return {"ok": False, "reason": "invalid_pattern"}
+    if not winning_pattern.issubset(called_set):
+        return {"ok": False, "reason": "uncalled_numbers"}
+    if total_pot <= 0:
+        return {"ok": False, "reason": "empty_pot"}
+
+    prize = round(total_pot * PRIZE_SHARE, 2)
+    owner_cut = round(total_pot * OWNER_SHARE, 2)
+    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+
+    ensure_user(winner_user_id)
+    with get_conn() as conn:
+        if is_postgres():
+            inserted = conn.execute(
+                """
+                INSERT INTO round_winners (round_id, winner_user_id, prize_amount, owner_share, created_at)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (round_id) DO NOTHING
+                RETURNING round_id
+                """,
+                (round_id, winner_user_id, prize, owner_cut, now_str),
+            ).fetchone()
+            if not inserted:
+                return {"ok": False, "reason": "duplicate_round_winner"}
+
+            conn.execute(
+                """
+                UPDATE users
+                SET withdrawable_balance = withdrawable_balance + %s
+                WHERE user_id = %s
+                """,
+                (prize, winner_user_id),
+            )
+        else:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO round_winners (round_id, winner_user_id, prize_amount, owner_share, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (round_id, winner_user_id, prize, owner_cut, now_str),
+            )
+            if cur.rowcount == 0:
+                return {"ok": False, "reason": "duplicate_round_winner"}
+
+            conn.execute(
+                """
+                UPDATE users
+                SET withdrawable_balance = withdrawable_balance + ?
+                WHERE user_id = ?
+                """,
+                (prize, winner_user_id),
+            )
+        conn.commit()
+
+    add_tx(
+        winner_user_id,
+        "win",
+        prize,
+        "approved",
+        method="REAL_WINNER",
+        note=f"round:{round_id}",
+    )
+    if ADMIN_ID:
+        add_tx(
+            ADMIN_ID,
+            "owner_share",
+            owner_cut,
+            "approved",
+            method="REAL_WINNER",
+            note=f"round:{round_id}",
+        )
+    return {
+        "ok": True,
+        "round_id": round_id,
+        "winner_user_id": winner_user_id,
+        "prize": prize,
+        "owner_share": owner_cut,
+    }
 
 
 def decide_transaction(tx_id: int, approved: bool) -> dict:
@@ -285,7 +443,7 @@ async def post_init(app: Application):
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ensure_user(update.effective_user.id)
     await update.message.reply_text(
-        "🎉 *እንኳን ወደ Fast Bingo በደህና መጡ!*\n\n"
+        "🎉 *እንኳን ወደ Super Fast Bingo በደህና መጡ!*\n\n"
         "ከታች ያለውን *Menu* በመንካት 7ቱን አማራጮች ይጠቀሙ።",
         parse_mode="Markdown",
     )
@@ -305,16 +463,25 @@ async def cmd_play(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bal = get_balance(user_id)
     total_bal = bal["total_balance"]
 
-    url_10 = build_game_url(10, total_bal, user_id)
-    url_50 = build_game_url(50, total_bal, user_id)
+    rows = []
+    if total_bal >= 10:
+        url_10 = build_game_url(10, total_bal, user_id)
+        rows.append([InlineKeyboardButton("🎮 PLAY | 10 ብር", web_app=WebAppInfo(url=url_10))])
+    if total_bal >= 50:
+        url_50 = build_game_url(50, total_bal, user_id)
+        rows.append([InlineKeyboardButton("Super Fast Bingo | 50 ብር", web_app=WebAppInfo(url=url_50))])
 
-    keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🎮 PLAY | 10 ብር", web_app=WebAppInfo(url=url_10))],
-        [InlineKeyboardButton("Super Fast Bingo | 50 ብር", web_app=WebAppInfo(url=url_50))],
-    ])
+    if not rows:
+        await update.message.reply_text(
+            f"❌ ለመጫወት በቂ ሂሳብ የለዎትም (ጠቅላላ ሂሳብ፡ *{total_bal:.2f} ETB*)።\n"
+            "እባክዎ መጀመሪያ `/deposit` በመጠቀም ሂሳብ ይሙሉ።",
+            parse_mode="Markdown",
+        )
+        return
+
     await update.message.reply_text(
         "🕹️ *PLAY IN:*\nChoose a room to join the game:",
-        reply_markup=keyboard,
+        reply_markup=InlineKeyboardMarkup(rows),
         parse_mode="Markdown",
     )
 
@@ -494,12 +661,23 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text("⚠️ እባክዎ ትክክለኛ ቁጥር ያስገቡ (ለምሳሌ፡ 100)።")
             return
 
+        context.user_data["dep_amount"] = amount
+        context.user_data["state"] = "awaiting_dep_receipt"
+        await update.message.reply_text(
+            f"🧾 የ *{amount:.2f} ETB* Telebirr Transaction ID / Reference ቁጥር ወይም የክፍያ ማስታወሻ ያስገቡ፦",
+            parse_mode="Markdown",
+        )
+        return
+
+    if state == "awaiting_dep_receipt":
+        amount = float(context.user_data.get("dep_amount", 0.0))
         method = context.user_data.get("dep_method", "TELE BIRR")
-        tx_id = add_tx(user_id, "deposit", amount, "pending", method=method)
+        receipt_note = text[:200]
+        tx_id = add_tx(user_id, "deposit", amount, "pending", method=method, note=receipt_note)
         context.user_data.clear()
 
         await update.message.reply_text(
-            f"⏳ የ *{amount:.2f} ETB* ({method}) ጥያቄዎ (#{tx_id}) ተልኳል። አድሚን ሲያጸድቀው ሂሳብዎ ይጨምራል።",
+            f"⏳ የ *{amount:.2f} ETB* ({method}) ጥያቄዎ (#{tx_id}) ከደረሰኝ ጋር ተልኳል። አድሚን ሲያረጋግጠው ሂሳብዎ ይጨምራል።",
             parse_mode="Markdown",
         )
         if ADMIN_ID:
@@ -509,7 +687,11 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]])
             await context.bot.send_message(
                 ADMIN_ID,
-                f"💳 *አዲስ የዲፖዚት ጥያቄ #{tx_id}*\nተጠቃሚ ID፦ `{user_id}`\nዘዴ፦ {method}\nመጠን፦ *{amount:.2f} ETB*",
+                f"💳 *አዲስ የዲፖዚት ጥያቄ #{tx_id}*\n"
+                f"ተጠቃሚ ID፦ `{user_id}`\n"
+                f"ዘዴ፦ {method}\n"
+                f"መጠን፦ *{amount:.2f} ETB*\n"
+                f"ደረሰኝ/Ref፦ `{receipt_note}`",
                 reply_markup=kb,
                 parse_mode="Markdown",
             )
