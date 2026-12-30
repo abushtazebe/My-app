@@ -3,10 +3,14 @@ import os
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
+from telegram import (
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+    WebAppInfo,
+)
 from telegram.ext import (
     ApplicationBuilder,
-    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -14,11 +18,13 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE").strip()
-MINI_APP_URL = os.environ.get(
+RAW_MINI_APP_URL = os.environ.get(
     "MINI_APP_URL", "https://abushtazebe.github.io/my-apps/"
 ).strip()
 TELEGRAM_NAME = os.environ.get("TELEGRAM_NAME", "Fast Bingo Owner").strip()
 TELEGRAM_PHONE = os.environ.get("TELEGRAM_PHONE", "").strip()
+ONE_LINE_IMAGE_URL = os.environ.get("ONE_LINE_IMAGE_URL", "").strip()
+FULL_HOUSE_IMAGE_URL = os.environ.get("FULL_HOUSE_IMAGE_URL", "").strip()
 
 
 def parse_owner_id() -> int:
@@ -29,6 +35,19 @@ def parse_owner_id() -> int:
         return 0
 
 
+def normalize_mini_app_url(url: str) -> str:
+    cleaned = (url or "https://abushtazebe.github.io/my-apps/").strip()
+    if "?" in cleaned:
+        base, query = cleaned.split("?", 1)
+        if not base.endswith("/") and not base.endswith(".html"):
+            base = f"{base}/"
+        return f"{base}?{query}"
+    if not cleaned.endswith("/") and not cleaned.endswith(".html"):
+        cleaned = f"{cleaned}/"
+    return cleaned
+
+
+MINI_APP_URL = normalize_mini_app_url(RAW_MINI_APP_URL)
 OWNER_ID = parse_owner_id()
 
 conn = sqlite3.connect("fast_bingo.db", check_same_thread=False)
@@ -113,57 +132,60 @@ def add_owner_balance(amount: int) -> int:
     return new_bal
 
 
-def build_mini_app_url(user_id: int, bal: int, room: int) -> str:
+def build_mini_app_url(user_id: int, bal: int, room: int, rule: str) -> str:
     sep = "&" if "?" in MINI_APP_URL else "?"
-    base = f"{MINI_APP_URL}{sep}room={room}&uid={user_id}&bal={bal}"
+    base = f"{MINI_APP_URL}{sep}room={room}&rule={rule}&uid={user_id}&bal={bal}"
     if OWNER_ID and user_id == OWNER_ID:
         owner_bal = get_owner_balance()
         return f"{base}&role=owner&owner=1&owner_bal={owner_bal}"
     return base
 
 
+def build_main_menu(user_id: int) -> ReplyKeyboardMarkup:
+    bal = get_balance(user_id)
+    rows = [
+        [
+            KeyboardButton(
+                "Play በ 10 ብር",
+                web_app=WebAppInfo(
+                    url=build_mini_app_url(user_id, bal, 10, "1line")
+                ),
+            ),
+            KeyboardButton(
+                "Super Fast Bingo በ 50 ብር",
+                web_app=WebAppInfo(
+                    url=build_mini_app_url(user_id, bal, 50, "full")
+                ),
+            ),
+        ],
+        [
+            KeyboardButton("Deposit (Telebirr)"),
+            KeyboardButton("Withdraw"),
+        ],
+        [
+            KeyboardButton("Balance"),
+            KeyboardButton("Instruction"),
+        ],
+    ]
+    if OWNER_ID and user_id == OWNER_ID:
+        rows.append([KeyboardButton("Owner Balance (20%)")])
+
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        input_field_placeholder="ሜኑ ይምረጡ...",
+    )
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
     user_id = update.effective_user.id
-    bal = get_balance(user_id)
-    contact_line = f"አስተዳዳሪ፡ **{TELEGRAM_NAME}**"
-    if TELEGRAM_PHONE:
-        contact_line += f" (`{TELEGRAM_PHONE}`)"
-
-    rows = [
-        [
-            InlineKeyboardButton(
-                "Play በ 10",
-                web_app=WebAppInfo(url=build_mini_app_url(user_id, bal, 10)),
-            ),
-            InlineKeyboardButton(
-                "Super Fast Bingo",
-                web_app=WebAppInfo(url=build_mini_app_url(user_id, bal, 50)),
-            ),
-        ],
-        [
-            InlineKeyboardButton("Deposit (Telebirr)", callback_data="deposit"),
-            InlineKeyboardButton("Balance", callback_data="balance"),
-        ],
-        [
-            InlineKeyboardButton("Withdraw", callback_data="withdraw_info"),
-            InlineKeyboardButton("How to Play", callback_data="rules"),
-        ],
-    ]
-    if OWNER_ID and user_id == OWNER_ID:
-        rows.append(
-            [InlineKeyboardButton("Owner Balance (20%)", callback_data="owner_balance")]
-        )
-
+    ensure_user(user_id)
     await update.message.reply_text(
-        f"እንኳን ወደ **Fast Bingo** በደህና መጡ!\n"
-        f"{contact_line}\n"
-        f"የእርስዎ ID፡ `{user_id}`\n"
-        f"ያለዎት ባላንስ፡ **{bal} ብር**\n\n"
-        f"Deposit ለማድረግ፡ `/deposit AMOUNT TX_ID` ይላኩ።",
+        "እንኳን ወደ **Fast Bingo** በደህና መጡ!",
         parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(rows),
+        reply_markup=build_main_menu(user_id),
     )
 
 
@@ -173,7 +195,7 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not context.args or len(context.args) < 1:
         await update.message.reply_text(
-            "አጠቃቀም፡ `/deposit AMOUNT TX_ID`\nምሳሌ፡ `/deposit 50 TX987654321`",
+            "አጠቃቀም፡ `/deposit 50` (ከፈለግክ የክፍያ ማስታወሻ መጨመር ትችላለህ)።",
             parse_mode="Markdown",
         )
         return
@@ -185,13 +207,11 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("እባክዎ ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `50`)።")
         return
 
-    tx_id = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "አልተገለጸም"
+    note = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "ቀጥታ ዲፖዚት"
     full_name = user.full_name or "ተጫዋች"
 
     await update.message.reply_text(
         f"የ **{amount} ብር** Deposit ጥያቄዎ ለባለቤቱ ተልኳል።\n"
-        f"• IDዎ፡ `{user.id}`\n"
-        f"• Ref፡ `{tx_id}`\n"
         f"ከተረጋገጠ በኋላ ባላንስዎ ይዘምናል።",
         parse_mode="Markdown",
     )
@@ -202,61 +222,76 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text=(
                 f"💳 **አዲስ Telebirr Deposit ጥያቄ**\n"
                 f"• ስም፡ {full_name}\n"
-                f"• Telegram ID፡ `{user.id}`\n"
+                f"• ID፡ `{user.id}`\n"
                 f"• መጠን፡ **{amount} ብር**\n"
-                f"• Ref/TX፡ `{tx_id}`\n\n"
+                f"• ማስታወሻ፡ `{note}`\n\n"
                 f"ለማጽደቅ፡ `/approve {user.id} {amount}`"
             ),
             parse_mode="Markdown",
         )
 
 
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.message:
+async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
         return
-    await query.answer()
-    user_id = query.from_user.id
+    text = (update.message.text or "").strip()
+    user_id = update.effective_user.id
     bal = get_balance(user_id)
 
-    if query.data == "balance":
-        await query.message.reply_text(
+    if text == "Balance":
+        await update.message.reply_text(
             f"የእርስዎ **Fast Bingo** ባላንስ፡ **{bal} ብር**\nID፡ `{user_id}`",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
-    elif query.data == "owner_balance":
+    elif text == "Owner Balance (20%)":
         if not OWNER_ID or user_id != OWNER_ID:
             return
         owner_bal = get_owner_balance()
-        await query.message.reply_text(
+        await update.message.reply_text(
             f"የባለቤት ባላንስ (20% ድርሻ)፡ **{owner_bal} ብር**\n"
             f"ለማውጣት፡ `/owner_withdraw AMOUNT`",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
-    elif query.data == "deposit":
+    elif text == "Deposit (Telebirr)":
         phone_text = f"`{TELEGRAM_PHONE}`" if TELEGRAM_PHONE else "ከባለቤቱ ያረጋግጡ"
-        await query.message.reply_text(
+        await update.message.reply_text(
             f"💳 **Deposit በቴሌብር**\n"
             f"1. በቴሌብር ወደ {phone_text} (**{TELEGRAM_NAME}**) ይላኩ።\n"
-            f"2. ከዚያ `/deposit AMOUNT TX_ID` ብለው ይላኩ።\n"
-            f"3. የእርስዎ ID፡ `{user_id}`",
+            f"2. ከዚያ `/deposit 50` ብለው ይላኩ (የእርስዎ ID፡ `{user_id}`)።",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
-    elif query.data == "withdraw_info":
-        await query.message.reply_text(
+    elif text == "Withdraw":
+        await update.message.reply_text(
             f"💸 **Withdraw (80% ሽልማት / ባላንስ)**\n"
             f"በሚኒ አፑ ውስጥ ያለውን **Withdraw ጠይቅ** ይጠቀሙ ወይም የቴሌብር ስልክዎን ለ **{TELEGRAM_NAME}** ያስገቡ።",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
-    elif query.data == "rules":
-        await query.message.reply_text(
-            "📋 **Fast Bingo እንዴት ይጫወታሉ?**\n"
-            "1. በቴሌብር Deposit አድርገው `/deposit AMOUNT TX_ID` ይላኩ።\n"
-            "2. ባላንስ ሲጸድቅ ወደ **Play በ 10** ወይም **Super Fast Bingo** ይግቡ።\n"
-            "3. ቦርድ ቁጥር ሲመርጡ ባላንስ ካለ ከባላንስዎ ይቀነሳል፤ ከሌለ «ባላንስ የለህም ባላንስ ያስገቡ» ይላል።\n"
-            "4. 80% ለአሸናፊ፣ 20% ወደ ባለቤት ባላንስ ይገባል።",
+    elif text == "Instruction":
+        rules_text = (
+            "📋 **Fast Bingo የአጫወት ህጎች**\n"
+            "• **Play በ 10 ብር:** **1 መስመር ዝግ** (አግድም፣ አቀባዊ ወይም ሰያፍ)\n"
+            "• **Super Fast Bingo በ 50 ብር:** **ሙሉ ዝግ** (የካርቴላውን 25 ቁጥሮች በሙሉ መዝጋት)\n"
+            "• **ክፍፍል:** 80% ለአሸናፊ፣ 20% ወደ ባለቤት ባላንስ።"
+        )
+        await update.message.reply_text(
+            rules_text,
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
+        if ONE_LINE_IMAGE_URL:
+            await update.message.reply_photo(
+                photo=ONE_LINE_IMAGE_URL,
+                caption="Play በ 10 ብር — 1 መስመር ዝግ",
+            )
+        if FULL_HOUSE_IMAGE_URL:
+            await update.message.reply_photo(
+                photo=FULL_HOUSE_IMAGE_URL,
+                caption="Super Fast Bingo በ 50 ብር — ሙሉ ዝግ",
+            )
 
 
 async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -342,6 +377,7 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"• የባለቤት ድርሻ (20%): **+{owner_cut} ብር** (ጠቅላላ ባለቤት፡ {owner_total} ብር)\n"
             f"• ቀሪ ባላንስዎ፡ **{current_bal} ብር**",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
 
     elif msg_type == "user_withdraw_request":
@@ -351,12 +387,13 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         ok, rem_bal = deduct_balance(user_id, amount)
         if amount <= 0 or not ok:
             await update.message.reply_text(
-                f"ባላንስ በቂ አይደለም። ለWithdraw የሚበቃ ባላንስ የለዎትም።"
+                "ባላንስ በቂ አይደለም። ለWithdraw የሚበቃ ባላንስ የለዎትም።"
             )
             return
         await update.message.reply_text(
             f"የ **Withdraw** ጥያቄዎ ተልኳል ({amount} ብር — Telebirr: `{phone}`)\nቀሪ ባላንስዎ፡ **{rem_bal} ብር**።",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
         if OWNER_ID:
             await context.bot.send_message(
@@ -390,6 +427,7 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"• Telebirr፡ `{phone}`\n"
             f"• ቀሪ የባለቤት ባላንስ፡ **{rem_owner_bal} ብር**",
             parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
         )
 
 
@@ -419,10 +457,10 @@ def main():
     app.add_handler(CommandHandler("deposit", deposit_cmd))
     app.add_handler(CommandHandler("approve", approve))
     app.add_handler(CommandHandler("owner_withdraw", owner_withdraw))
-    app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(
         MessageHandler(filters.StatusUpdate.WEB_APP_DATA, webapp_data_handler)
     )
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text_handler))
     app.run_polling()
 
 
