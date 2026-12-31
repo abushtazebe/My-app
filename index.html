@@ -395,18 +395,36 @@
     const playerId = String(user.id || params.get("uid") || params.get("user_id") || "guest");
     const playerName = user.first_name || "ተጫዋች";
 
-    const balStorageKey = `fast_bingo_bal_${playerId}_${stakeEtb}`;
-    const urlBal = Number(params.get("bal") ?? params.get("balance") ?? NaN);
-    const savedBal = Number(sessionStorage.getItem(balStorageKey) ?? NaN);
+    const balStorageKey = `fast_bingo_bal_v2_${playerId}_${stakeEtb}`;
+    const seedKey = `fast_bingo_seed_v2_${playerId}_${stakeEtb}`;
+
+    const rawUrlBal = params.get("bal") ?? params.get("balance");
+    const hasUrlBal = rawUrlBal !== null && Number.isFinite(Number(rawUrlBal));
+    const urlBal = hasUrlBal ? Math.max(0, Number(rawUrlBal)) : null;
+
+    const savedRaw = localStorage.getItem(balStorageKey);
+    const savedBal = savedRaw !== null && Number.isFinite(Number(savedRaw)) ? Math.max(0, Number(savedRaw)) : null;
 
     let currentBalance = 0;
-    if (Number.isFinite(urlBal) && urlBal > 0) {
-      currentBalance = urlBal;
-      sessionStorage.setItem(balStorageKey, String(currentBalance));
-    } else if (Number.isFinite(savedBal)) {
+    if (savedBal !== null) {
       currentBalance = savedBal;
-    } else if (Number.isFinite(urlBal)) {
+      const lastSeed = localStorage.getItem(seedKey);
+      if (hasUrlBal && urlBal > savedBal && String(urlBal) !== lastSeed) {
+        currentBalance = urlBal;
+        localStorage.setItem(balStorageKey, String(currentBalance));
+        localStorage.setItem(seedKey, String(urlBal));
+      }
+    } else if (hasUrlBal) {
       currentBalance = urlBal;
+      localStorage.setItem(balStorageKey, String(currentBalance));
+      localStorage.setItem(seedKey, String(urlBal));
+    }
+
+    if (params.has("bal") || params.has("balance")) {
+      const cleanUrl = new URL(location.href);
+      cleanUrl.searchParams.delete("bal");
+      cleanUrl.searchParams.delete("balance");
+      history.replaceState(null, "", cleanUrl.toString());
     }
 
     const callIntervalMs = isFullHouseRoom ? 1200 : 1800;
@@ -444,6 +462,11 @@
     function setBanner(type, text) {
       statusBannerEl.className = `status-banner ${type}`;
       statusBannerEl.textContent = text;
+    }
+
+    function syncBalanceStorage(val) {
+      currentBalance = Math.max(0, Number(val) || 0);
+      localStorage.setItem(balStorageKey, String(currentBalance));
     }
 
     function getPoolTotal(count) {
@@ -531,14 +554,13 @@
         return;
       }
       if (currentBalance < stakeEtb) {
-        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (አሁን: ${currentBalance.toFixed(2)} ብር)። Deposit ያድርጉ።`);
+        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)። Deposit ያድርጉ።`);
         showToast("ባላንስ የለህም");
         updateStats();
         return;
       }
 
-      currentBalance -= stakeEtb;
-      sessionStorage.setItem(balStorageKey, String(currentBalance));
+      syncBalanceStorage(currentBalance - stakeEtb);
       confirmedCardThisRound = cardToConfirm;
       takenCards.set(cardToConfirm, playerId);
 
@@ -549,7 +571,7 @@
       }
 
       selectedInfoEl.textContent = `ካርቴላ #${cardToConfirm} ተረጋግጧል`;
-      setBanner("ok", `✅ ተረጋግጧል! ካርቴላ #${cardToConfirm} ተይዟል።`);
+      setBanner("ok", `✅ ጸድቋል! ካርቴላ #${cardToConfirm} ተረጋግጧል (ቀሪ: ${currentBalance.toFixed(2)} ብር)።`);
       updateStats();
 
       if (tg) {
@@ -571,7 +593,7 @@
 
       const amount = Math.floor(currentBalance);
       if (amount <= 0) {
-        setBanner("err", "⚠️ ለWithdraw የሚበቃ ባላንስ የለዎትም።");
+        setBanner("err", "⚠️ ባላንስ የለህም! ለWithdraw የሚበቃ ሂሳብ የለዎትም።");
         return;
       }
 
@@ -743,8 +765,7 @@
       }
 
       if (wonByPlayer && confirmedCardThisRound !== null) {
-        currentBalance += totalDerash;
-        sessionStorage.setItem(balStorageKey, String(currentBalance));
+        syncBalanceStorage(currentBalance + totalDerash);
         updateStats();
 
         const ruleLabel = isFullHouseRoom ? "ሙሉ ዝግ (FULL)" : "1 መስመር ዝግ (1LINE)";
