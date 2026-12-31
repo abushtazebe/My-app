@@ -33,6 +33,7 @@ logger = logging.getLogger("fast_bingo_bot")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE").strip()
 DEFAULT_MINI_APP_URL = "https://abushtazebe.github.io/My-app/index.html"
 RAW_MINI_APP_URL = os.environ.get("MINI_APP_URL", DEFAULT_MINI_APP_URL).strip()
+API_PUBLIC_URL = os.environ.get("API_PUBLIC_URL", "").strip().rstrip("/")
 TELEGRAM_NAME = os.environ.get("TELEGRAM_NAME", "Fast Bingo Owner").strip()
 TELEGRAM_PHONE = os.environ.get("TELEGRAM_PHONE", "").strip()
 ONE_LINE_IMAGE_URL = os.environ.get("ONE_LINE_IMAGE_URL", "").strip()
@@ -113,6 +114,18 @@ cur.execute(
         amount INTEGER NOT NULL,
         status TEXT NOT NULL,
         note TEXT DEFAULT ''
+    )
+    """
+)
+cur.execute(
+    """
+    CREATE TABLE IF NOT EXISTS locked_cards (
+        room INTEGER NOT NULL,
+        card INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'locked',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (room, card)
     )
     """
 )
@@ -252,9 +265,74 @@ def add_owner_balance(amount: int) -> int:
     return new_bal
 
 
+def lock_card(room: int, card: int, user_id: int) -> tuple[bool, int | None]:
+    """Locks a cartela for user_id. Returns (success, owner_user_id_if_locked)."""
+    with db_lock:
+        cur.execute(
+            "SELECT user_id FROM locked_cards WHERE room = ? AND card = ?",
+            (int(room), int(card)),
+        )
+        row = cur.fetchone()
+        if row:
+            existing_user = int(row[0])
+            if existing_user != int(user_id):
+                return False, existing_user
+            return True, existing_user
+        cur.execute(
+            "INSERT INTO locked_cards (room, card, user_id, status) VALUES (?, ?, ?, 'locked')",
+            (int(room), int(card), int(user_id)),
+        )
+        conn.commit()
+        return True, int(user_id)
+
+
+def release_card_lock(room: int, card: int, user_id: int | None = None) -> None:
+    with db_lock:
+        if user_id is None:
+            cur.execute(
+                "DELETE FROM locked_cards WHERE room = ? AND card = ?",
+                (int(room), int(card)),
+            )
+        else:
+            cur.execute(
+                "DELETE FROM locked_cards WHERE room = ? AND card = ? AND user_id = ?",
+                (int(room), int(card), int(user_id)),
+            )
+        conn.commit()
+
+
+def list_locked_cards(room: int) -> list[dict]:
+    with db_lock:
+        cur.execute(
+            "SELECT card, user_id, status FROM locked_cards WHERE room = ? ORDER BY card ASC",
+            (int(room),),
+        )
+        rows = cur.fetchall()
+        return [{"card": int(r[0]), "user_id": int(r[1]), "status": str(r[2])} for r in rows]
+
+
+def build_approval_message(amount: int, new_bal: int) -> str:
+    if amount == 10:
+        room_hint = "ከታች ካለው ሜኑ **Play በ 10 ብር**ን ብቻ መርጠው ይጫወቱ።"
+    elif amount == 50:
+        room_hint = "ከታች ካለው ሜኑ **Super Fast Bingo በ 50 ብር**ን ብቻ መርጠው ይጫወቱ።"
+    elif amount < 50:
+        room_hint = "ከታች ካለው ሜኑ **Play በ 10 ብር**ን ይጠቀሙ (ለ50 ብር ጨዋታ ተጨማሪ ባላንስ ያስፈልጋል)።"
+    else:
+        room_hint = "ከታች ካለው ሜኑ **Super Fast Bingo በ 50 ብር** ወይም **Play በ 10 ብር** መምረጥ ይችላሉ።"
+
+    return (
+        f"ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
+        f"አዲስ ባላንስዎ: **{new_bal} ብር**።\n"
+        f"{room_hint}"
+    )
+
+
 def build_mini_app_url(user_id: int, bal: int, room: int, rule: str) -> str:
     sep = "&" if "?" in MINI_APP_URL else "?"
     base = f"{MINI_APP_URL}{sep}room={room}&rule={rule}&uid={user_id}&bal={bal}"
+    if API_PUBLIC_URL:
+        base = f"{base}&api={API_PUBLIC_URL}"
     if is_owner(user_id):
         owner_bal = get_owner_balance()
         return f"{base}&role=owner&owner=1&owner_bal={owner_bal}"
@@ -360,13 +438,13 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not context.args:
         context.user_data["awaiting_deposit_amount"] = True
         await update.message.reply_text(
-            "የላኩትን የብር መጠን ብቻ ይጻፉ (ለምሳሌ `50`)።",
+            "የላኩትን የብር መጠን ብቻ ይጻፉ (ለምሳሌ `10` ወይም `50`)።",
             parse_mode="Markdown",
         )
         return
     amount = parse_positive_amount(context.args[0])
     if amount is None:
-        await update.message.reply_text("እባክዎ ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `50`)።")
+        await update.message.reply_text("እባክዎ ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `10` ወይም `50`)።")
         return
 
     note = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "Telebirr ቀጥታ"
@@ -489,10 +567,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         await context.bot.send_message(
             chat_id=target_id,
-            text=(
-                f"ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
-                f"አዲስ ባላንስዎ: **{new_bal} ብር**። ከታች ካለው ሜኑ **Play በ 10 ብር** ወይም **Super Fast Bingo በ 50 ብር** ይምረጡ።"
-            ),
+            text=build_approval_message(amount, new_bal),
             parse_mode="Markdown",
             reply_markup=build_main_menu(target_id),
         )
@@ -525,10 +600,7 @@ async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         await context.bot.send_message(
             chat_id=target_id,
-            text=(
-                f"ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
-                f"አዲስ ባላንስዎ: **{new_bal} ብር**። ከታች ካለው ሜኑ **Play በ 10 ብር** ወይም **Super Fast Bingo በ 50 ብር** ይምረጡ።"
-            ),
+            text=build_approval_message(amount, new_bal),
             parse_mode="Markdown",
             reply_markup=build_main_menu(target_id),
         )
@@ -624,7 +696,7 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     msg_type = payload.get("type")
 
-    if msg_type == "select_card":
+    if msg_type in ("select_card", "lock_card", "confirm_card"):
         room = int(payload.get("room", 10))
         card = int(payload.get("card", 0))
         ok, current_bal = deduct_balance(user_id, room)
@@ -635,12 +707,22 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             )
             return
 
+        locked, owner_uid = lock_card(room, card, user_id)
+        if not locked:
+            add_deposit_balance(user_id, room)
+            await update.message.reply_text(
+                f"ቦርድ **#{card}** በሌላ ተጫዋች (`{owner_uid}`) ተቆልፏል። ሌላ ካርቴላ ይምረጡ።",
+                parse_mode="Markdown",
+                reply_markup=build_main_menu(user_id),
+            )
+            return
+
         owner_cut = int(round(room * 0.2))
         owner_total = add_owner_balance(owner_cut)
-        log_tx(user_id, "card_buy", room, "completed", f"room={room},card={card}")
+        log_tx(user_id, "card_buy", room, "locked", f"room={room},card={card}")
 
         await update.message.reply_text(
-            f"ቦርድ **#{card}** ተረጋግጧል (Room {room} ብር)።\n"
+            f"ቦርድ **#{card}** ተቆልፎ ተረጋግጧል (Room {room} ብር)።\n"
             f"• ከባላንስዎ የተቀነሰ: **-{room} ብር**\n"
             f"• ቀሪ ባላንስዎ: **{current_bal} ብር**",
             parse_mode="Markdown",
@@ -648,8 +730,14 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         await notify_admins(
             context,
-            f"Room {room} — Board #{card} | User `{user_id}` | Owner +{owner_cut} ብር (Total: {owner_total} ብር)",
+            f"Room {room} — Board #{card} LOCKED | User `{user_id}` | Owner +{owner_cut} ብር (Total: {owner_total} ብር)",
         )
+
+    elif msg_type == "unlock_card":
+        room = int(payload.get("room", 10))
+        card = int(payload.get("card", 0))
+        release_card_lock(room, card, user_id)
+        log_tx(user_id, "card_unlock", room, "released", f"room={room},card={card}")
 
     elif msg_type in ("win_payout", "claim_win"):
         prize = int(payload.get("prize", payload.get("amount", 0)))
@@ -722,10 +810,95 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 class HealthHandler(BaseHTTPRequestHandler):
+    def _set_cors(self) -> None:
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
+    def _send_json(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self._set_cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._set_cors()
+        self.end_headers()
+
     def do_GET(self):
+        parsed = urlparse(self.path)
+        if parsed.path == "/api/health":
+            self._send_json(200, {"ok": True, "service": "fast_bingo_bot"})
+            return
+        if parsed.path == "/api/card/status":
+            qs = dict(
+                part.split("=", 1) for part in (parsed.query or "").split("&") if "=" in part
+            )
+            try:
+                room = int(qs.get("room", "10"))
+            except ValueError:
+                room = 10
+            self._send_json(200, {"ok": True, "room": room, "locked_cards": list_locked_cards(room)})
+            return
+
         self.send_response(200)
+        self._set_cors()
         self.end_headers()
         self.wfile.write(b"OK")
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"ok": False, "error": "invalid_json"})
+            return
+
+        if parsed.path == "/api/card/lock":
+            try:
+                user_id = int(data.get("user_id", 0))
+                room = int(data.get("room", 10))
+                card = int(data.get("card", 0))
+            except ValueError:
+                self._send_json(400, {"ok": False, "error": "invalid_params"})
+                return
+            if user_id <= 0 or card <= 0:
+                self._send_json(400, {"ok": False, "error": "missing_user_or_card"})
+                return
+
+            ok, current_bal = deduct_balance(user_id, room)
+            if not ok:
+                self._send_json(409, {"ok": False, "error": "insufficient_balance", "balance": current_bal})
+                return
+
+            locked, owner_uid = lock_card(room, card, user_id)
+            if not locked:
+                add_deposit_balance(user_id, room)
+                self._send_json(409, {"ok": False, "error": "card_locked", "owner_user_id": owner_uid})
+                return
+
+            owner_cut = int(round(room * 0.2))
+            add_owner_balance(owner_cut)
+            log_tx(user_id, "card_buy", room, "locked", f"room={room},card={card},via=api")
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "room": room,
+                    "card": card,
+                    "locked_by": user_id,
+                    "balance": current_bal,
+                },
+            )
+            return
+
+        self._send_json(404, {"ok": False, "error": "not_found"})
 
     def log_message(self, format, *args):
         return
