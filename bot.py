@@ -5,7 +5,7 @@ import re
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 from telegram import (
     InlineKeyboardButton,
@@ -31,7 +31,7 @@ logging.basicConfig(
 logger = logging.getLogger("fast_bingo_bot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE").strip()
-DEFAULT_MINI_APP_URL = "https://abushtazebe.github.io/My-app/index.html"
+DEFAULT_MINI_APP_URL = "https://abushtazebe.github.io/my-apps/index.html"
 RAW_MINI_APP_URL = os.environ.get("MINI_APP_URL", DEFAULT_MINI_APP_URL).strip()
 API_PUBLIC_URL = os.environ.get("API_PUBLIC_URL", "").strip().rstrip("/")
 TELEGRAM_NAME = os.environ.get("TELEGRAM_NAME", "Fast Bingo Owner").strip()
@@ -239,12 +239,22 @@ def add_win_balance(user_id: int, amount: int) -> int:
 
 
 def deduct_balance(user_id: int, amount: int) -> tuple[bool, int]:
-    current = get_balance(user_id)
     amt = int(amount)
-    if current < amt:
-        return False, current
-    new_bal = set_balance(user_id, current - amt)
-    return True, new_bal
+    with db_lock:
+        cur.execute(
+            "INSERT OR IGNORE INTO users (user_id, balance, total_deposited) VALUES (?, 0, 0)",
+            (user_id,),
+        )
+        cur.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+        row = cur.fetchone()
+        current = int(row[0]) if row else 0
+        if current < amt:
+            conn.commit()
+            return False, current
+        new_bal = max(0, current - amt)
+        cur.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_bal, user_id))
+        conn.commit()
+        return True, new_bal
 
 
 def get_owner_balance() -> int:
@@ -266,7 +276,6 @@ def add_owner_balance(amount: int) -> int:
 
 
 def lock_card(room: int, card: int, user_id: int) -> tuple[bool, int | None]:
-    """Locks a cartela for user_id. Returns (success, owner_user_id_if_locked)."""
     with db_lock:
         cur.execute(
             "SELECT user_id FROM locked_cards WHERE room = ? AND card = ?",
@@ -835,11 +844,10 @@ class HealthHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"ok": True, "service": "fast_bingo_bot"})
             return
         if parsed.path == "/api/card/status":
-            qs = dict(
-                part.split("=", 1) for part in (parsed.query or "").split("&") if "=" in part
-            )
+            qs = parse_qs(parsed.query or "")
+            raw_room = (qs.get("room") or ["10"])[0]
             try:
-                room = int(qs.get("room", "10"))
+                room = int(raw_room)
             except ValueError:
                 room = 10
             self._send_json(200, {"ok": True, "room": room, "locked_cards": list_locked_cards(room)})
