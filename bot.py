@@ -1,5 +1,7 @@
 import json
+import logging
 import os
+import re
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -21,6 +23,12 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("fast_bingo_bot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE").strip()
 DEFAULT_MINI_APP_URL = "https://abushtazebe.github.io/My-app/index.html"
@@ -73,6 +81,9 @@ OWNER_ID = parse_int_env("OWNER_ID", 0)
 ADMIN_IDS = parse_admin_ids(OWNER_ID)
 MINI_APP_URL = normalize_mini_app_url(RAW_MINI_APP_URL)
 
+if not ADMIN_IDS:
+    logger.warning("OWNER_ID / ADMIN_IDS is empty; deposit alerts will not reach an admin.")
+
 # --- ዳታቤዝ (SQLite) ---
 db_lock = threading.Lock()
 conn = sqlite3.connect("fast_bingo.db", check_same_thread=False)
@@ -118,12 +129,45 @@ def is_owner(user_id: int) -> bool:
     return bool(OWNER_ID and user_id == OWNER_ID)
 
 
-def log_tx(user_id: int, tx_type: str, amount: int, status: str, note: str = "") -> None:
+def parse_positive_amount(text: str) -> int | None:
+    match = re.search(r"\d+", text or "")
+    if not match:
+        return None
+    val = int(match.group(0))
+    return val if val > 0 else None
+
+
+def log_tx(user_id: int, tx_type: str, amount: int, status: str, note: str = "") -> int:
     with db_lock:
         cur.execute(
             "INSERT INTO transactions (user_id, tx_type, amount, status, note) VALUES (?, ?, ?, ?, ?)",
             (user_id, tx_type, int(amount), status, note),
         )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def get_tx_status(tx_id: int) -> str | None:
+    with db_lock:
+        cur.execute("SELECT status FROM transactions WHERE id = ?", (tx_id,))
+        row = cur.fetchone()
+        return str(row[0]) if row else None
+
+
+def update_tx_status(tx_id: int, status: str, note_append: str = "") -> None:
+    with db_lock:
+        if note_append:
+            cur.execute(
+                """
+                UPDATE transactions
+                SET status = ?,
+                    note = CASE WHEN note = '' THEN ? ELSE note || ' | ' || ? END
+                WHERE id = ?
+                """,
+                (status, note_append, note_append, tx_id),
+            )
+        else:
+            cur.execute("UPDATE transactions SET status = ? WHERE id = ?", (status, tx_id))
         conn.commit()
 
 
@@ -148,10 +192,7 @@ def set_balance(user_id: int, new_bal: int) -> int:
     ensure_user(user_id)
     safe_bal = max(0, int(new_bal))
     with db_lock:
-        cur.execute(
-            "UPDATE users SET balance = ? WHERE user_id = ?",
-            (safe_bal, user_id),
-        )
+        cur.execute("UPDATE users SET balance = ? WHERE user_id = ?", (safe_bal, user_id))
         conn.commit()
     return safe_bal
 
@@ -221,6 +262,23 @@ def build_mini_app_url(user_id: int, bal: int, room: int, rule: str) -> str:
     return base
 
 
+def build_play_inline_keyboard(user_id: int, bal: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🎮 Play በ 10 ብር",
+                    web_app=WebAppInfo(url=build_mini_app_url(user_id, bal, 10, "1line")),
+                ),
+                InlineKeyboardButton(
+                    "⚡ Super 50 ብር",
+                    web_app=WebAppInfo(url=build_mini_app_url(user_id, bal, 50, "full")),
+                ),
+            ]
+        ]
+    )
+
+
 def build_main_menu(user_id: int) -> ReplyKeyboardMarkup:
     bal = get_balance(user_id)
     rows = [
@@ -262,8 +320,8 @@ async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_mar
                 parse_mode="Markdown",
                 reply_markup=reply_markup,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to notify admin %s: %s", admin_id, exc)
 
 
 async def send_deposit_request(
@@ -273,11 +331,11 @@ async def send_deposit_request(
         return
     user = update.effective_user
     full_name = user.full_name or "ተጫዋች"
-    log_tx(user.id, "deposit", amount, "pending", note)
+    tx_id = log_tx(user.id, "deposit", amount, "pending", note)
 
     await update.message.reply_text(
-        f"የ **{amount} ብር** Telebirr Deposit ጥያቄዎ ተልኳል።\n"
-        f"ከተረጋገጠ በኋላ ባላንስዎ ይዘምናል።",
+        f"⏳ የ **{amount} ብር** Telebirr Deposit ጥያቄዎ (#{tx_id}) ተልኳል።\n"
+        f"ባለቤቱ ሲያረጋግጥ ባላንስዎ በራስ-ሰር ይዘምናል።",
         parse_mode="Markdown",
         reply_markup=build_main_menu(user.id),
     )
@@ -285,13 +343,13 @@ async def send_deposit_request(
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"dep_ok:{user.id}:{amount}"),
-                InlineKeyboardButton("❌ አትቀበል", callback_data=f"dep_no:{user.id}:{amount}"),
+                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"dep_ok:{tx_id}:{user.id}:{amount}"),
+                InlineKeyboardButton("❌ አትቀበል", callback_data=f"dep_no:{tx_id}:{user.id}:{amount}"),
             ]
         ]
     )
     msg = (
-        f"💳 **አዲስ Telebirr Deposit ጥያቄ**\n"
+        f"💳 **አዲስ Telebirr Deposit ጥያቄ (#{tx_id})**\n"
         f"• ስም፡ {full_name}\n"
         f"• ID፡ `{user.id}`\n"
         f"• መጠን፡ **{amount} ብር**\n"
@@ -324,11 +382,8 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             parse_mode="Markdown",
         )
         return
-    try:
-        amount = int(context.args[0])
-        if amount <= 0:
-            raise ValueError()
-    except ValueError:
+    amount = parse_positive_amount(context.args[0])
+    if amount is None:
         await update.message.reply_text("እባክዎ ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `50`)።")
         return
 
@@ -340,18 +395,19 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
-    text = (update.message.text or "").strip()
+    raw_text = (update.message.text or "").strip()
+    norm = raw_text.lower()
     user_id = update.effective_user.id
     bal = get_balance(user_id)
 
-    if text == "Balance":
+    if norm == "balance":
         context.user_data.pop("awaiting_deposit_amount", None)
         await update.message.reply_text(
             f"የእርስዎ **Fast Bingo** ባላንስ፡ **{bal} ብር**\nID፡ `{user_id}`",
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
-    elif text == "Owner Balance":
+    elif norm == "owner balance":
         context.user_data.pop("awaiting_deposit_amount", None)
         if not is_owner(user_id):
             return
@@ -361,7 +417,7 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
-    elif text == "Deposit (Telebirr)":
+    elif norm == "deposit (telebirr)":
         context.user_data["awaiting_deposit_amount"] = True
         phone_text = f"`{TELEGRAM_PHONE}`" if TELEGRAM_PHONE else "ከባለቤቱ ያረጋግጡ"
         await update.message.reply_text(
@@ -372,7 +428,7 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
-    elif text == "Withdraw":
+    elif norm == "withdraw":
         context.user_data.pop("awaiting_deposit_amount", None)
         await update.message.reply_text(
             f"💸 **Withdraw**\n"
@@ -381,7 +437,7 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
-    elif text == "Instruction":
+    elif norm == "instruction":
         context.user_data.pop("awaiting_deposit_amount", None)
         rules_text = (
             "📋 **Fast Bingo የአጫወት ህጎች**\n"
@@ -404,17 +460,14 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
                 caption="Super Fast Bingo በ 50 ብር — ሙሉ ዝግ",
             )
     elif context.user_data.get("awaiting_deposit_amount"):
-        try:
-            amount = int(text)
-            if amount <= 0:
-                raise ValueError()
-        except ValueError:
+        amount = parse_positive_amount(raw_text)
+        if amount is None:
             await update.message.reply_text(
                 "እባክዎ የላኩትን የብር መጠን በቁጥር ብቻ ያስገቡ (ለምሳሌ `10` ወይም `50`)።"
             )
             return
         context.user_data.pop("awaiting_deposit_amount", None)
-        await send_deposit_request(update, context, amount, "Telebirr ቀጥታ")
+        await send_deposit_request(update, context, amount, f"raw={raw_text}")
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -427,29 +480,45 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     await query.answer()
     parts = query.data.split(":")
-    if len(parts) != 3:
+    if len(parts) != 4:
         return
-    action, uid_str, amt_str = parts
-    target_id = int(uid_str)
-    amount = int(amt_str)
+    action, tx_str, uid_str, amt_str = parts
+    try:
+        tx_id = int(tx_str)
+        target_id = int(uid_str)
+        amount = int(amt_str)
+    except ValueError:
+        return
+
     approver_id = query.from_user.id
+    current_status = get_tx_status(tx_id)
+    if current_status and current_status != "pending":
+        await query.edit_message_text(
+            f"ℹ️ ይህ ጥያቄ (#{tx_id}) ቀደም ብሎ `{current_status}` ሆኗል።",
+            parse_mode="Markdown",
+        )
+        return
 
     if action == "dep_ok":
         new_bal = add_deposit_balance(target_id, amount)
-        log_tx(target_id, "deposit", amount, "approved", f"admin={approver_id}")
+        update_tx_status(tx_id, "approved", f"admin={approver_id}")
         await query.edit_message_text(
-            f"✅ ጸድቋል (በ `{approver_id}`)! User `{target_id}` +{amount} ብር → ባላንስ **{new_bal} ብር**",
+            f"✅ ጸድቋል (#{tx_id}, በ `{approver_id}`)! User `{target_id}` +{amount} ብር → ባላንስ **{new_bal} ብር**",
             parse_mode="Markdown",
         )
         await context.bot.send_message(
             chat_id=target_id,
-            text=f"✅ ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል። አዲስ ባላንስዎ፡ **{new_bal} ብር**።",
+            text=(
+                f"✅ ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
+                f"አዲስ ባላንስዎ፡ **{new_bal} ብር**። ከታች ባለው ቁልፍ ጨዋታውን ይክፈቱ፦"
+            ),
             parse_mode="Markdown",
+            reply_markup=build_play_inline_keyboard(target_id, new_bal),
         )
     elif action == "dep_no":
-        log_tx(target_id, "deposit", amount, "rejected", f"admin={approver_id}")
+        update_tx_status(tx_id, "rejected", f"admin={approver_id}")
         await query.edit_message_text(
-            f"❌ ተቀባይነት አላገኘም (በ `{approver_id}`) — User `{target_id}`, {amount} ብር",
+            f"❌ ተቀባይነት አላገኘም (#{tx_id}, በ `{approver_id}`) — User `{target_id}`, {amount} ብር",
             parse_mode="Markdown",
         )
         await context.bot.send_message(
@@ -467,15 +536,19 @@ async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if amount <= 0:
             raise ValueError()
         new_bal = add_deposit_balance(target_id, amount)
-        log_tx(target_id, "deposit", amount, "approved", f"cmd_admin={update.effective_user.id}")
+        tx_id = log_tx(target_id, "deposit", amount, "approved", f"cmd_admin={update.effective_user.id}")
         await update.message.reply_text(
-            f"ተጸድቋል! User `{target_id}` አዲስ ባላንስ፡ **{new_bal} ብር**",
+            f"✅ ተጸድቋል (#{tx_id})! User `{target_id}` አዲስ ባላንስ፡ **{new_bal} ብር**",
             parse_mode="Markdown",
         )
         await context.bot.send_message(
             chat_id=target_id,
-            text=f"✅ ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል። አዲስ ባላንስዎ፡ **{new_bal} ብር**።",
+            text=(
+                f"✅ ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
+                f"አዲስ ባላንስዎ፡ **{new_bal} ብር**። ከታች ባለው ቁልፍ ጨዋታውን ይክፈቱ፦"
+            ),
             parse_mode="Markdown",
+            reply_markup=build_play_inline_keyboard(target_id, new_bal),
         )
     except Exception:
         await update.message.reply_text(
@@ -525,6 +598,7 @@ async def reject_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             chat_id=target_id,
             text=f"የ **{amount} ብር** Withdraw ጥያቄዎ አልተሳካም፤ ገንዘቡ ወደ ባላንስዎ ተመልሷል (አዲስ ባላንስ፡ **{new_bal} ብር**).",
             parse_mode="Markdown",
+            reply_markup=build_play_inline_keyboard(target_id, new_bal),
         )
     except Exception:
         await update.message.reply_text(
@@ -604,7 +678,7 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"🎉 እንኳን ደስ አለዎት! የ **{prize} ብር** ሽልማት ወደ ባላንስዎ ገብቷል።\n"
             f"አዲስ ባላንስዎ፡ **{new_bal} ብር**",
             parse_mode="Markdown",
-            reply_markup=build_main_menu(user_id),
+            reply_markup=build_play_inline_keyboard(user_id, new_bal),
         )
         await notify_admins(
             context,
@@ -621,15 +695,15 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
                 "ባላንስ በቂ አይደለም። ለWithdraw የሚበቃ ባላንስ የለዎትም።"
             )
             return
-        log_tx(user_id, "withdraw", amount, "pending", f"phone={phone}")
+        tx_id = log_tx(user_id, "withdraw", amount, "pending", f"phone={phone}")
         await update.message.reply_text(
-            f"የ **Withdraw** ጥያቄዎ ተልኳል ({amount} ብር — Telebirr: `{phone}`)\nቀሪ ባላንስዎ፡ **{rem_bal} ብር**።",
+            f"የ **Withdraw** ጥያቄዎ (#{tx_id}) ተልኳል ({amount} ብር — Telebirr: `{phone}`)\nቀሪ ባላንስዎ፡ **{rem_bal} ብር**።",
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
         await notify_admins(
             context,
-            f"💸 **አዲስ Withdraw ጥያቄ (Fast Bingo)**\n"
+            f"💸 **አዲስ Withdraw ጥያቄ (#{tx_id})**\n"
             f"• ተጫዋች፡ {name} (`{user_id}`)\n"
             f"• መጠን፡ **{amount} ብር**\n"
             f"• Telebirr፡ `{phone}`\n"
@@ -694,7 +768,7 @@ def main() -> None:
         MessageHandler(filters.StatusUpdate.WEB_APP_DATA, webapp_data_handler)
     )
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text_handler))
-    app.run_polling()
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
