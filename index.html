@@ -13,6 +13,7 @@
       --border: #334155;
       --gold: #f59e0b;
       --green: #22c55e;
+      --red: #ef4444;
       --b-col: #2563eb;
       --i-col: #dc2626;
       --n-col: #d97706;
@@ -92,7 +93,27 @@
       text-align: center;
       min-height: 18px;
     }
-    .selected-info.taken-alert { color: #f87171; font-weight: 700; }
+    .status-banner {
+      display: none;
+      margin-top: 8px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      text-align: center;
+      font-size: 14px;
+      font-weight: 900;
+    }
+    .status-banner.ok {
+      display: block;
+      background: #065f46;
+      color: #d1fae5;
+      border: 2px solid #22c55e;
+    }
+    .status-banner.err {
+      display: block;
+      background: #7f1d1d;
+      color: #fee2e2;
+      border: 2px solid var(--red);
+    }
 
     /* Lobby */
     .timer-bar {
@@ -145,7 +166,7 @@
     .card.taken {
       background: #1e293b;
       color: #f87171;
-      border-color: #ef4444;
+      border-color: var(--red);
       cursor: not-allowed;
     }
 
@@ -161,11 +182,11 @@
       color: #fff;
       font-size: 12px;
     }
-    .bingo-hdr div:nth-child(1){background:var(--b-col)}
-    .bingo-hdr div:nth-child(2){background:var(--i-col)}
-    .bingo-hdr div:nth-child(3){background:var(--n-col)}
-    .bingo-hdr div:nth-child(4){background:var(--g-col)}
-    .bingo-hdr div:nth-child(5){background:var(--o-col)}
+    .bingo-hdr div:nth-child(1) { background: var(--b-col); }
+    .bingo-hdr div:nth-child(2) { background: var(--i-col); }
+    .bingo-hdr div:nth-child(3) { background: var(--n-col); }
+    .bingo-hdr div:nth-child(4) { background: var(--g-col); }
+    .bingo-hdr div:nth-child(5) { background: var(--o-col); }
     .bingo-rows { display: grid; grid-template-columns: repeat(5, 1fr); font-size: 10px; text-align: center; }
     .cell { padding: 3px 0; border: 0.5px solid #e2e8f0; }
     .cell.called { background: var(--green); color: #fff; font-weight: 700; }
@@ -242,7 +263,7 @@
     .winners-list div { padding: 3px 0; border-bottom: 1px dashed #cbd5e1; }
     .winners-list div:last-child { border-bottom: none; }
     .next-bar { height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-top: 10px; }
-    .next-fill { height: 100%; width: 100%; background: var(--gold); transition: width 1s linear; }
+    .next-fill { height: 100%; width: 100%; background: var(--gold); transition: width 0.9s linear; }
 
     .toast {
       position: fixed;
@@ -267,7 +288,7 @@
   <div class="top">
     <div class="title-row">
       <h2 id="brandTitle">Fast Bingo</h2>
-      <span class="badge" id="roomBadge">1–1000</span>
+      <span class="badge" id="roomBadge">1-1000</span>
     </div>
     <div class="stats-bar">
       <div class="stat-box">
@@ -292,6 +313,7 @@
       <button class="btn-warn" id="withdrawBtn" type="button">Withdraw ጠይቅ</button>
     </div>
     <div class="selected-info" id="selectedInfo">የተመረጠ ካርቴላ: የለም</div>
+    <div class="status-banner" id="statusBanner"></div>
   </div>
 
   <section id="lobby">
@@ -346,18 +368,19 @@
     }
 
     const params = new URLSearchParams(location.search);
-    const stakeEtb = Number(params.get("room") || 10);
-    const balance = Number(params.get("balance") || 0);
+    const stakeEtb = Math.max(1, Number(params.get("room") || 10));
+    const initialBal = Number(params.get("bal") ?? params.get("balance") ?? 0);
+    let currentBalance = Number.isFinite(initialBal) ? initialBal : 0;
+
     const isSuper = stakeEtb >= 50;
     const callIntervalMs = isSuper ? 1200 : 1800;
 
     const user = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : {};
-    const playerId = String(user.id || params.get("user_id") || "guest");
+    const playerId = String(user.id || params.get("uid") || params.get("user_id") || "guest");
     const playerName = user.first_name || "ተጫዋች";
 
     document.getElementById("brandTitle").textContent = isSuper ? "Super Fast Bingo" : "Fast Bingo";
     document.getElementById("roomBadge").textContent = isSuper ? "SUPER 50 ETB" : `ROOM ${stakeEtb} ETB`;
-    document.getElementById("balanceValue").textContent = balance.toFixed(2);
 
     const selectedCards = [];
     const takenCards = new Map();
@@ -366,18 +389,22 @@
     const playersLabelEl = document.getElementById("playersLabel");
     const playersValueEl = document.getElementById("playersValue");
     const prizeValueEl = document.getElementById("prizeValue");
+    const balanceValueEl = document.getElementById("balanceValue");
     const selectedInfoEl = document.getElementById("selectedInfo");
+    const statusBannerEl = document.getElementById("statusBanner");
     const toastEl = document.getElementById("toast");
 
     let toastTimer = null;
-    function showTakenMessage(cardNum) {
-      const msg = `ካርቴላ #${cardNum} ተይዟል`;
-      selectedInfoEl.textContent = msg;
-      selectedInfoEl.classList.add("taken-alert");
+    function showToast(msg) {
       toastEl.textContent = msg;
       toastEl.classList.add("show");
       clearTimeout(toastTimer);
       toastTimer = setTimeout(() => toastEl.classList.remove("show"), 1800);
+    }
+
+    function setBanner(type, text) {
+      statusBannerEl.className = `status-banner ${type}`;
+      statusBannerEl.textContent = text;
     }
 
     function getPrizeAmount(count) {
@@ -403,6 +430,7 @@
       playersLabelEl.textContent = `የሰው ብዛት (${count})`;
       playersValueEl.textContent = String(count);
       prizeValueEl.textContent = `${prize} ብር`;
+      balanceValueEl.textContent = currentBalance.toFixed(2);
       document.getElementById("winnerPrize").textContent = `${prize} ብር`;
       renderSlots();
     }
@@ -419,7 +447,10 @@
 
       el.addEventListener("click", () => {
         if (takenCards.has(num)) {
-          showTakenMessage(num);
+          const msg = `ካርቴላ #${num} ተይዟል`;
+          selectedInfoEl.textContent = msg;
+          setBanner("err", `⚠️ ${msg}`);
+          showToast(msg);
           return;
         }
         clearSelectionOutline();
@@ -429,7 +460,6 @@
           const node = gridEl.querySelector(`.card[data-card="${n}"]`);
           if (node) node.classList.add("selected");
         });
-        selectedInfoEl.classList.remove("taken-alert");
         selectedInfoEl.textContent = `የተመረጠ ካርቴላ: #${num}`;
         renderSlots();
       });
@@ -440,24 +470,34 @@
     document.getElementById("confirmBtn").addEventListener("click", () => {
       const cardToConfirm = selectedCards[selectedCards.length - 1];
       if (!cardToConfirm) {
-        selectedInfoEl.classList.remove("taken-alert");
         selectedInfoEl.textContent = "መጀመሪያ ካርቴላ ቁጥር ይምረጡ";
+        setBanner("err", "⚠️ መጀመሪያ ካርቴላ ቁጥር ይምረጡ!");
         return;
       }
       if (takenCards.has(cardToConfirm)) {
-        showTakenMessage(cardToConfirm);
+        const msg = `ካርቴላ #${cardToConfirm} ተይዟል`;
+        selectedInfoEl.textContent = msg;
+        setBanner("err", `⚠️ ${msg}`);
+        showToast(msg);
+        return;
+      }
+      if (currentBalance < stakeEtb) {
+        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (አሁን: ${currentBalance.toFixed(2)} ብር)`);
+        showToast("ባላንስ የለህም");
         return;
       }
 
+      currentBalance -= stakeEtb;
       takenCards.set(cardToConfirm, playerId);
+
       const cardEl = gridEl.querySelector(`.card[data-card="${cardToConfirm}"]`);
       if (cardEl) {
         cardEl.classList.remove("selected");
         cardEl.classList.add("taken");
       }
 
-      selectedInfoEl.classList.remove("taken-alert");
       selectedInfoEl.textContent = `ካርቴላ #${cardToConfirm} ተረጋግጧል`;
+      setBanner("ok", `✅ ተረጋግጧል! ካርቴላ #${cardToConfirm} ተይዟል።`);
       updateStats();
 
       if (tg) {
@@ -476,7 +516,12 @@
       const phone = prompt("የTelebirr ስልክ ቁጥር ያስገቡ:");
       if (!phone || !phone.trim()) return;
 
-      const amount = getPrizeAmount(takenCards.size);
+      const amount = Math.floor(currentBalance);
+      if (amount <= 0) {
+        setBanner("err", "⚠️ ለWithdraw የሚበቃ ባላንስ የለዎትም።");
+        return;
+      }
+
       if (tg) {
         tg.sendData(JSON.stringify({
           type: "user_withdraw_request",
@@ -576,7 +621,7 @@
         ring.classList.add("pulse");
         setTimeout(() => ring.classList.remove("pulse"), 220);
 
-        cellsByNum[num]?.classList.add("called");
+        if (cellsByNum[num]) cellsByNum[num].classList.add("called");
         cardCells.forEach((x) => { if (x.val === num) x.el.classList.add("hit"); });
 
         recent.unshift({ label, color: col.color });
@@ -609,11 +654,14 @@
       modal.style.display = "flex";
 
       let sec = 11;
+      const fillEl = document.getElementById("nextFill");
       document.getElementById("nextSec").textContent = sec;
+      fillEl.style.width = "100%";
+
       const t = setInterval(() => {
         sec -= 1;
         document.getElementById("nextSec").textContent = Math.max(0, sec);
-        document.getElementById("nextFill").style.width = `${(sec / 11) * 100}%`;
+        fillEl.style.width = `${Math.max(0, (sec / 11) * 100)}%`;
         if (sec <= 0) {
           clearInterval(t);
           location.reload();
