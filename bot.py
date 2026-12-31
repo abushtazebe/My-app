@@ -1,0 +1,760 @@
+import json
+import logging
+import os
+import re
+import sqlite3
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlparse, urlunparse
+
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    Update,
+    WebAppInfo,
+)
+from telegram.ext import (
+    ApplicationBuilder,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger("fast_bingo_bot")
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "YOUR_BOT_TOKEN_HERE").strip()
+DEFAULT_MINI_APP_URL = "https://abushtazebe.github.io/My-app/index.html"
+RAW_MINI_APP_URL = os.environ.get("MINI_APP_URL", DEFAULT_MINI_APP_URL).strip()
+TELEGRAM_NAME = os.environ.get("TELEGRAM_NAME", "Fast Bingo Owner").strip()
+TELEGRAM_PHONE = os.environ.get("TELEGRAM_PHONE", "").strip()
+ONE_LINE_IMAGE_URL = os.environ.get("ONE_LINE_IMAGE_URL", "").strip()
+FULL_HOUSE_IMAGE_URL = os.environ.get("FULL_HOUSE_IMAGE_URL", "").strip()
+PORT = int(os.environ.get("PORT", "10000"))
+
+
+def parse_int_env(name: str, default: int = 0) -> int:
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def parse_admin_ids(owner_id: int) -> set[int]:
+    admins: set[int] = set()
+    if owner_id:
+        admins.add(owner_id)
+    raw = os.environ.get("ADMIN_IDS", "")
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned.isdigit():
+            admins.add(int(cleaned))
+    return admins
+
+
+def normalize_mini_app_url(url: str) -> str:
+    cleaned = (url or DEFAULT_MINI_APP_URL).strip()
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return DEFAULT_MINI_APP_URL
+    path = parsed.path or "/"
+    if path == "/":
+        path = "/index.html"
+    elif not path.endswith("/") and "." not in path.rsplit("/", 1)[-1]:
+        path = f"{path}/index.html"
+    elif path.endswith("/"):
+        path = f"{path}index.html"
+    return urlunparse(
+        (parsed.scheme, parsed.netloc, path, parsed.params, parsed.query, "")
+    )
+
+
+OWNER_ID = parse_int_env("OWNER_ID", 0)
+ADMIN_IDS = parse_admin_ids(OWNER_ID)
+MINI_APP_URL = normalize_mini_app_url(RAW_MINI_APP_URL)
+
+if not ADMIN_IDS:
+    logger.warning("OWNER_ID / ADMIN_IDS is empty; deposit alerts will not reach an admin.")
+
+db_lock = threading.Lock()
+conn = sqlite3.connect("fast_bingo.db", check_same_thread=False)
+cur = conn.cursor()
+cur.execute(
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        balance INTEGER DEFAULT 0,
+        total_deposited INTEGER DEFAULT 0
+    )
+    """
+)
+cur.execute(
+    """
+    CREATE TABLE IF NOT EXISTS owner_wallet (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        balance INTEGER DEFAULT 0
+    )
+    """
+)
+cur.execute(
+    """
+    CREATE TABLE IF NOT EXISTS transactions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        tx_type TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        note TEXT DEFAULT ''
+    )
+    """
+)
+cur.execute("INSERT OR IGNORE INTO owner_wallet (id, balance) VALUES (1, 0)")
+conn.commit()
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def is_owner(user_id: int) -> bool:
+    return bool(OWNER_ID and user_id == OWNER_ID)
+
+
+def parse_positive_amount(text: str) -> int | None:
+    match = re.search(r"\d+", text or "")
+    if not match:
+        return None
+    val = int(match.group(0))
+    return val if val > 0 else None
+
+
+def log_tx(user_id: int, tx_type: str, amount: int, status: str, note: str = "") -> int:
+    with db_lock:
+        cur.execute(
+            "INSERT INTO transactions (user_id, tx_type, amount, status, note) VALUES (?, ?, ?, ?, ?)",
+            (user_id, tx_type, int(amount), status, note),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def get_tx_status(tx_id: int) -> str | None:
+    with db_lock:
+        cur.execute("SELECT status FROM transactions WHERE id = ?", (tx_id,))
+        row = cur.fetchone()
+        return str(row[0]) if row else None
+
+
+def update_tx_status(tx_id: int, status: str, note_append: str = "") -> None:
+    with db_lock:
+        if note_append:
+            cur.execute(
+                """
+                UPDATE transactions
+                SET status = ?,
+                    note = CASE WHEN note = '' THEN ? ELSE note || ' | ' || ? END
+                WHERE id = ?
+                """,
+                (status, note_append, note_append, tx_id),
+            )
+        else:
+            cur.execute("UPDATE transactions SET status = ? WHERE id = ?", (status, tx_id))
+        conn.commit()
+
+
+def ensure_user(user_id: int) -> None:
+    with db_lock:
+        cur.execute(
+            "INSERT OR IGNORE INTO users (user_id, balance, total_deposited) VALUES (?, 0, 0)",
+            (user_id,),
+        )
+        conn.commit()
+
+
+def get_balance(user_id: int) -> int:
+    ensure_user(user_id)
+    with db_lock:
+        cur.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+def set_balance(user_id: int, new_bal: int) -> int:
+    ensure_user(user_id)
+    safe_bal = max(0, int(new_bal))
+    with db_lock:
+        cur.execute("UPDATE users SET balance = ? WHERE user_id = ?", (safe_bal, user_id))
+        conn.commit()
+    return safe_bal
+
+
+def add_deposit_balance(user_id: int, amount: int) -> int:
+    ensure_user(user_id)
+    amt = int(amount)
+    with db_lock:
+        cur.execute(
+            """
+            UPDATE users
+            SET balance = MAX(0, balance + ?),
+                total_deposited = MAX(0, total_deposited + ?)
+            WHERE user_id = ?
+            """,
+            (amt, max(0, amt), user_id),
+        )
+        conn.commit()
+    return get_balance(user_id)
+
+
+def add_win_balance(user_id: int, amount: int) -> int:
+    ensure_user(user_id)
+    amt = max(0, int(amount))
+    with db_lock:
+        cur.execute(
+            "UPDATE users SET balance = MAX(0, balance + ?) WHERE user_id = ?",
+            (amt, user_id),
+        )
+        conn.commit()
+    return get_balance(user_id)
+
+
+def deduct_balance(user_id: int, amount: int) -> tuple[bool, int]:
+    current = get_balance(user_id)
+    amt = int(amount)
+    if current < amt:
+        return False, current
+    new_bal = set_balance(user_id, current - amt)
+    return True, new_bal
+
+
+def get_owner_balance() -> int:
+    with db_lock:
+        cur.execute("SELECT balance FROM owner_wallet WHERE id = 1")
+        row = cur.fetchone()
+        return int(row[0]) if row else 0
+
+
+def add_owner_balance(amount: int) -> int:
+    with db_lock:
+        cur.execute("SELECT balance FROM owner_wallet WHERE id = 1")
+        row = cur.fetchone()
+        current = int(row[0]) if row else 0
+        new_bal = max(0, current + int(amount))
+        cur.execute("UPDATE owner_wallet SET balance = ? WHERE id = 1", (new_bal,))
+        conn.commit()
+    return new_bal
+
+
+def build_mini_app_url(user_id: int, bal: int, room: int, rule: str) -> str:
+    sep = "&" if "?" in MINI_APP_URL else "?"
+    base = f"{MINI_APP_URL}{sep}room={room}&rule={rule}&uid={user_id}&bal={bal}"
+    if is_owner(user_id):
+        owner_bal = get_owner_balance()
+        return f"{base}&role=owner&owner=1&owner_bal={owner_bal}"
+    return base
+
+
+def build_main_menu(user_id: int) -> ReplyKeyboardMarkup:
+    bal = get_balance(user_id)
+    rows = [
+        [
+            KeyboardButton(
+                "Play በ 10 ብር",
+                web_app=WebAppInfo(url=build_mini_app_url(user_id, bal, 10, "1line")),
+            ),
+            KeyboardButton(
+                "Super Fast Bingo በ 50 ብር",
+                web_app=WebAppInfo(url=build_mini_app_url(user_id, bal, 50, "full")),
+            ),
+        ],
+        [
+            KeyboardButton("Deposit (Telebirr)"),
+            KeyboardButton("Withdraw"),
+        ],
+        [
+            KeyboardButton("Balance"),
+            KeyboardButton("Instruction"),
+        ],
+    ]
+    if is_owner(user_id):
+        rows.append([KeyboardButton("Owner Balance")])
+
+    return ReplyKeyboardMarkup(
+        rows,
+        resize_keyboard=True,
+        input_field_placeholder="",
+    )
+
+
+async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_markup=None) -> None:
+    for admin_id in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin_id,
+                text=text,
+                parse_mode="Markdown",
+                reply_markup=reply_markup,
+            )
+        except Exception as exc:
+            logger.warning("Failed to notify admin %s: %s", admin_id, exc)
+
+
+async def send_deposit_request(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int, note: str
+) -> None:
+    if not update.message or not update.effective_user:
+        return
+    user = update.effective_user
+    full_name = user.full_name or "ተጫዋች"
+    tx_id = log_tx(user.id, "deposit", amount, "pending", note)
+
+    await update.message.reply_text(
+        f"የ **{amount} ብር** Telebirr Deposit ጥያቄዎ (#{tx_id}) ተልኳል።\n"
+        f"ባለቤቱ ሲያረጋግጥ ባላንስዎ በራስ-ሰር ይዘምናል።",
+        parse_mode="Markdown",
+        reply_markup=build_main_menu(user.id),
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"dep_ok:{tx_id}:{user.id}:{amount}"),
+                InlineKeyboardButton("❌ አትቀበል", callback_data=f"dep_no:{tx_id}:{user.id}:{amount}"),
+            ]
+        ]
+    )
+    msg = (
+        f"አዲስ Telebirr Deposit ጥያቄ (#{tx_id})\n"
+        f"• ስም: {full_name}\n"
+        f"• ID: `{user.id}`\n"
+        f"• መጠን: **{amount} ብር**\n"
+        f"• ማስታወሻ: `{note}`\n\n"
+        f"ወይም በትዕዛዝ: `/approve {user.id} {amount}`"
+    )
+    await notify_admins(context, msg, reply_markup=keyboard)
+
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    user_id = update.effective_user.id
+    ensure_user(user_id)
+    context.user_data.pop("awaiting_deposit_amount", None)
+    await update.message.reply_text(
+        "እንኳን ወደ **Fast Bingo** በደህና መጡ!",
+        parse_mode="Markdown",
+        reply_markup=build_main_menu(user_id),
+    )
+
+
+async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if not context.args:
+        context.user_data["awaiting_deposit_amount"] = True
+        await update.message.reply_text(
+            "የላኩትን የብር መጠን ብቻ ይጻፉ (ለምሳሌ `50`)።",
+            parse_mode="Markdown",
+        )
+        return
+    amount = parse_positive_amount(context.args[0])
+    if amount is None:
+        await update.message.reply_text("እባክዎ ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `50`)።")
+        return
+
+    note = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "Telebirr ቀጥታ"
+    context.user_data.pop("awaiting_deposit_amount", None)
+    await send_deposit_request(update, context, amount, note)
+
+
+async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    raw_text = (update.message.text or "").strip()
+    norm = raw_text.lower()
+    user_id = update.effective_user.id
+    bal = get_balance(user_id)
+
+    if norm == "balance":
+        context.user_data.pop("awaiting_deposit_amount", None)
+        await update.message.reply_text(
+            f"የእርስዎ **Fast Bingo** ባላንስ: **{bal} ብር**\nID: `{user_id}`",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+    elif norm == "owner balance":
+        context.user_data.pop("awaiting_deposit_amount", None)
+        if not is_owner(user_id):
+            return
+        owner_bal = get_owner_balance()
+        await update.message.reply_text(
+            f"የባለቤት ባላንስ: **{owner_bal} ብር**\nለማውጣት: `/owner_withdraw AMOUNT`",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+    elif norm == "deposit (telebirr)":
+        context.user_data["awaiting_deposit_amount"] = True
+        phone_text = f"`{TELEGRAM_PHONE}`" if TELEGRAM_PHONE else "ከባለቤቱ ያረጋግጡ"
+        await update.message.reply_text(
+            f"Telebirr Deposit\n"
+            f"1. በቴሌብር ወደ {phone_text} (**{TELEGRAM_NAME}**) ይላኩ።\n"
+            f"2. የላኩትን የብር መጠን በቁጥር ብቻ ይጻፉ (ለምሳሌ `10` ወይም `50`) ወይም `/deposit 50` ይላኩ።\n"
+            f"• IDዎ: `{user_id}`",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+    elif norm == "withdraw":
+        context.user_data.pop("awaiting_deposit_amount", None)
+        await update.message.reply_text(
+            f"Withdraw\n"
+            f"በሚኒ አፑ ውስጥ ያለውን **Withdraw ጠይቅ** ይጠቀሙ ወይም የቴሌብር ስልክዎን ለ **{TELEGRAM_NAME}** ያስገቡ።",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+    elif norm == "instruction":
+        context.user_data.pop("awaiting_deposit_amount", None)
+        rules_text = (
+            "Fast Bingo የአጫወት ህጎች\n"
+            "• **Play በ 10 ብር:** **1 መስመር ዝግ** (አግድም፣ አቀባዊ ወይም ሰያፍ)\n"
+            "• **Super Fast Bingo በ 50 ብር:** **ሙሉ ዝግ** (የካርቴላውን 25 ቁጥሮች በሙሉ መዝጋት)"
+        )
+        await update.message.reply_text(
+            rules_text,
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+        if ONE_LINE_IMAGE_URL:
+            await update.message.reply_photo(
+                photo=ONE_LINE_IMAGE_URL,
+                caption="Play በ 10 ብር — 1 መስመር ዝግ",
+            )
+        if FULL_HOUSE_IMAGE_URL:
+            await update.message.reply_photo(
+                photo=FULL_HOUSE_IMAGE_URL,
+                caption="Super Fast Bingo በ 50 ብር — ሙሉ ዝግ",
+            )
+    elif context.user_data.get("awaiting_deposit_amount"):
+        amount = parse_positive_amount(raw_text)
+        if amount is None:
+            await update.message.reply_text(
+                "እባክዎ የላኩትን የብር መጠን በቁጥር ብቻ ያስገቡ (ለምሳሌ `10` ወይም `50`)።"
+            )
+            return
+        context.user_data.pop("awaiting_deposit_amount", None)
+        await send_deposit_request(update, context, amount, f"raw={raw_text}")
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+    if not is_admin(query.from_user.id):
+        await query.answer("የአድሚን/ማናጀር ፈቃድ የለዎትም።", show_alert=True)
+        return
+
+    await query.answer()
+    parts = query.data.split(":")
+    if len(parts) != 4:
+        return
+    action, tx_str, uid_str, amt_str = parts
+    try:
+        tx_id = int(tx_str)
+        target_id = int(uid_str)
+        amount = int(amt_str)
+    except ValueError:
+        return
+
+    approver_id = query.from_user.id
+    current_status = get_tx_status(tx_id)
+    if current_status and current_status != "pending":
+        await query.edit_message_text(
+            f"ይህ ጥያቄ (#{tx_id}) ቀደም ብሎ `{current_status}` ሆኗል።",
+            parse_mode="Markdown",
+        )
+        return
+
+    if action == "dep_ok":
+        new_bal = add_deposit_balance(target_id, amount)
+        update_tx_status(tx_id, "approved", f"admin={approver_id}")
+        await query.edit_message_text(
+            f"ጸድቋል (#{tx_id}, በ `{approver_id}`)! User `{target_id}` +{amount} ብር → ባላንስ **{new_bal} ብር**",
+            parse_mode="Markdown",
+        )
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=(
+                f"ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
+                f"አዲስ ባላንስዎ: **{new_bal} ብር**። ከታች ካለው ሜኑ **Play በ 10 ብር** ወይም **Super Fast Bingo በ 50 ብር** ይምረጡ።"
+            ),
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(target_id),
+        )
+    elif action == "dep_no":
+        update_tx_status(tx_id, "rejected", f"admin={approver_id}")
+        await query.edit_message_text(
+            f"ተቀባይነት አላገኘም (#{tx_id}, በ `{approver_id}`) — User `{target_id}`, {amount} ብር",
+            parse_mode="Markdown",
+        )
+        await context.bot.send_message(
+            chat_id=target_id,
+            text="ክፍያው አልተረጋገጠም። እባክዎ የቴሌብር መልዕክትዎን ያረጋግጡ።",
+            reply_markup=build_main_menu(target_id),
+        )
+
+
+async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    try:
+        target_id = int(context.args[0])
+        amount = int(context.args[1])
+        if amount <= 0:
+            raise ValueError()
+        new_bal = add_deposit_balance(target_id, amount)
+        tx_id = log_tx(target_id, "deposit", amount, "approved", f"cmd_admin={update.effective_user.id}")
+        await update.message.reply_text(
+            f"ተጸድቋል (#{tx_id})! User `{target_id}` አዲስ ባላንስ: **{new_bal} ብር**",
+            parse_mode="Markdown",
+        )
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=(
+                f"ተረጋግጧል! የ **{amount} ብር** Deposit ተጸድቋል።\n"
+                f"አዲስ ባላንስዎ: **{new_bal} ብር**። ከታች ካለው ሜኑ **Play በ 10 ብር** ወይም **Super Fast Bingo በ 50 ብር** ይምረጡ።"
+            ),
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(target_id),
+        )
+    except Exception:
+        await update.message.reply_text(
+            "አጠቃቀም: `/approve USER_ID AMOUNT`", parse_mode="Markdown"
+        )
+
+
+async def approve_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    try:
+        target_id = int(context.args[0])
+        amount = int(context.args[1])
+        if amount <= 0:
+            raise ValueError()
+        log_tx(target_id, "withdraw", amount, "approved", f"cmd_admin={update.effective_user.id}")
+        await update.message.reply_text(
+            f"Withdraw ተጸድቋል! User `{target_id}` — **{amount} ብር** ተልኳል።",
+            parse_mode="Markdown",
+        )
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=f"የ **{amount} ብር** Withdraw ጥያቄዎ ተጸድቆ በቴሌብር ተልኳል።",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(target_id),
+        )
+    except Exception:
+        await update.message.reply_text(
+            "አጠቃቀም: `/approve_withdraw USER_ID AMOUNT`", parse_mode="Markdown"
+        )
+
+
+async def reject_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not is_admin(update.effective_user.id):
+        return
+    try:
+        target_id = int(context.args[0])
+        amount = int(context.args[1])
+        if amount <= 0:
+            raise ValueError()
+        new_bal = add_deposit_balance(target_id, amount)
+        log_tx(target_id, "withdraw", amount, "rejected_refunded", f"cmd_admin={update.effective_user.id}")
+        await update.message.reply_text(
+            f"Withdraw ተመልሷል! User `{target_id}` **{amount} ብር** ተመልሶለታል (ባላንስ: **{new_bal} ብር**)",
+            parse_mode="Markdown",
+        )
+        await context.bot.send_message(
+            chat_id=target_id,
+            text=f"የ **{amount} ብር** Withdraw ጥያቄዎ አልተሳካም፤ ገንዘቡ ወደ ባላንስዎ ተመልሷል (አዲስ ባላንስ: **{new_bal} ብር**).",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(target_id),
+        )
+    except Exception:
+        await update.message.reply_text(
+            "አጠቃቀም: `/reject_withdraw USER_ID AMOUNT`", parse_mode="Markdown"
+        )
+
+
+async def owner_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user or not is_owner(update.effective_user.id):
+        return
+    try:
+        amount = int(context.args[0])
+        current = get_owner_balance()
+        if amount <= 0 or amount > current:
+            await update.message.reply_text(
+                f"በቂ የባለቤት ባላንስ የለም። አሁን ያለው: **{current} ብር**",
+                parse_mode="Markdown",
+            )
+            return
+        new_bal = add_owner_balance(-amount)
+        log_tx(update.effective_user.id, "owner_withdraw", amount, "approved", "cmd")
+        await update.message.reply_text(
+            f"የባለቤት Withdraw ተመዝግቧል: **-{amount} ብር**\nቀሪ የባለቤት ባላንስ: **{new_bal} ብር**",
+            parse_mode="Markdown",
+        )
+    except Exception:
+        await update.message.reply_text(
+            "አጠቃቀም: `/owner_withdraw AMOUNT`", parse_mode="Markdown"
+        )
+
+
+async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.message.web_app_data or not update.effective_user:
+        return
+    user_id = update.effective_user.id
+    try:
+        payload = json.loads(update.message.web_app_data.data)
+    except Exception:
+        return
+
+    msg_type = payload.get("type")
+
+    if msg_type == "select_card":
+        room = int(payload.get("room", 10))
+        card = int(payload.get("card", 0))
+        ok, current_bal = deduct_balance(user_id, room)
+        if not ok:
+            await update.message.reply_text(
+                f"ባላንስ የለህም ባላንስ ያስገቡ (አሁን ያለዎት: {current_bal} ብር፣ {room} ብር ያስፈልጋል)።",
+                reply_markup=build_main_menu(user_id),
+            )
+            return
+
+        owner_cut = int(round(room * 0.2))
+        owner_total = add_owner_balance(owner_cut)
+        log_tx(user_id, "card_buy", room, "completed", f"room={room},card={card}")
+
+        await update.message.reply_text(
+            f"ቦርድ **#{card}** ተረጋግጧል (Room {room} ብር)።\n"
+            f"• ከባላንስዎ የተቀነሰ: **-{room} ብር**\n"
+            f"• ቀሪ ባላንስዎ: **{current_bal} ብር**",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+        await notify_admins(
+            context,
+            f"Room {room} — Board #{card} | User `{user_id}` | Owner +{owner_cut} ብር (Total: {owner_total} ብር)",
+        )
+
+    elif msg_type in ("win_payout", "claim_win"):
+        prize = int(payload.get("prize", payload.get("amount", 0)))
+        room = int(payload.get("room", 0))
+        if prize <= 0:
+            return
+        new_bal = add_win_balance(user_id, prize)
+        log_tx(user_id, "win", prize, "credited", f"room={room}")
+        await update.message.reply_text(
+            f"እንኳን ደስ አለዎት! የ **{prize} ብር** ሽልማት ወደ ባላንስዎ ገብቷል።\n"
+            f"አዲስ ባላንስዎ: **{new_bal} ብር**",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+        await notify_admins(
+            context,
+            f"Win: User `{user_id}` +{prize} ብር (Room {room}) -> Bal: {new_bal} ብር",
+        )
+
+    elif msg_type == "user_withdraw_request":
+        amount = int(payload.get("amount", 0))
+        phone = str(payload.get("phone", "")).strip()
+        name = str(payload.get("name", "ተጫዋች"))
+        ok, rem_bal = deduct_balance(user_id, amount)
+        if amount <= 0 or not ok:
+            await update.message.reply_text(
+                "ባላንስ የለህም ባላንስ ያስገቡ።",
+                reply_markup=build_main_menu(user_id),
+            )
+            return
+        tx_id = log_tx(user_id, "withdraw", amount, "pending", f"phone={phone}")
+        await update.message.reply_text(
+            f"የ **Withdraw** ጥያቄዎ (#{tx_id}) ተልኳል ({amount} ብር — Telebirr: `{phone}`)\nቀሪ ባላንስዎ: **{rem_bal} ብር**።",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+        await notify_admins(
+            context,
+            f"አዲስ Withdraw ጥያቄ (#{tx_id})\n"
+            f"• ተጫዋች: {name} (`{user_id}`)\n"
+            f"• መጠን: **{amount} ብር**\n"
+            f"• Telebirr: `{phone}`\n"
+            f"• ቀሪ ባላንስ: **{rem_bal} ብር**\n\n"
+            f"ለማጽደቅ: `/approve_withdraw {user_id} {amount}`\n"
+            f"ለመመለስ: `/reject_withdraw {user_id} {amount}`",
+        )
+
+    elif msg_type == "owner_withdraw_request":
+        if not is_owner(user_id):
+            return
+        amount = int(payload.get("amount", 0))
+        phone = str(payload.get("phone", TELEGRAM_PHONE)).strip()
+        current_owner_bal = get_owner_balance()
+        if amount <= 0 or amount > current_owner_bal:
+            await update.message.reply_text(
+                f"በቂ የባለቤት ባላንስ የለም። አሁን ያለው: **{current_owner_bal} ብር**",
+                parse_mode="Markdown",
+            )
+            return
+        rem_owner_bal = add_owner_balance(-amount)
+        log_tx(user_id, "owner_withdraw", amount, "approved", f"phone={phone}")
+        await update.message.reply_text(
+            f"የባለቤት Withdraw ጥያቄ ተመዝግቧል\n"
+            f"• መጠን: **{amount} ብር**\n"
+            f"• Telebirr: `{phone}`\n"
+            f"• ቀሪ የባለቤት ባላንስ: **{rem_owner_bal} ብር**",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
+
+    def log_message(self, format, *args):
+        return
+
+
+def start_health_server() -> None:
+    HTTPServer(("0.0.0.0", PORT), HealthHandler).serve_forever()
+
+
+def main() -> None:
+    if not BOT_TOKEN or BOT_TOKEN == "YOUR_BOT_TOKEN_HERE":
+        raise RuntimeError("BOT_TOKEN environment variable is missing.")
+
+    threading.Thread(target=start_health_server, daemon=True).start()
+
+    app = ApplicationBuilder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("deposit", deposit_cmd))
+    app.add_handler(CommandHandler("approve", approve))
+    app.add_handler(CommandHandler("approve_withdraw", approve_withdraw))
+    app.add_handler(CommandHandler("reject_withdraw", reject_withdraw))
+    app.add_handler(CommandHandler("owner_withdraw", owner_withdraw))
+    app.add_handler(CallbackQueryHandler(callback_handler))
+    app.add_handler(
+        MessageHandler(filters.StatusUpdate.WEB_APP_DATA, webapp_data_handler)
+    )
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, menu_text_handler))
+    app.run_polling(drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
