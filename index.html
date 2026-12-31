@@ -62,6 +62,11 @@
       color: #93c5fd;
       border-color: #3b82f6;
     }
+    .badge.locked {
+      background: #064e3b;
+      color: #6ee7b7;
+      border-color: #10b981;
+    }
     .stats-bar {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -131,11 +136,29 @@
 
     /* Lobby */
     .timer-bar {
-      text-align: center;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      background: #0f172a;
+      border: 1px solid #334155;
+      border-radius: 10px;
+      padding: 8px 12px;
       margin-bottom: 8px;
       font-weight: 800;
       color: #fde047;
       font-size: 13px;
+    }
+    .lock-pill {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #1e293b;
+      color: #cbd5e1;
+    }
+    .lock-pill.active {
+      background: #065f46;
+      color: #d1fae5;
     }
     .slots {
       display: grid;
@@ -151,6 +174,13 @@
       color: #cbd5e1;
       font-size: 12px;
       background: #0f172a;
+    }
+    .slot.confirmed {
+      border-style: solid;
+      border-color: var(--green);
+      background: #064e3b;
+      color: #ecfdf5;
+      font-weight: 800;
     }
     .grid {
       display: grid;
@@ -181,6 +211,12 @@
       background: #1e293b;
       color: #f87171;
       border-color: var(--red);
+      cursor: not-allowed;
+    }
+    .card.mine {
+      background: #065f46;
+      color: #ecfdf5;
+      border-color: var(--green);
       cursor: not-allowed;
     }
 
@@ -305,6 +341,7 @@
       <div class="badges">
         <span class="badge" id="roomBadge">ROOM 10 ETB</span>
         <span class="badge rule" id="ruleBadge">1 መስመር ዝግ</span>
+        <span class="badge locked" id="lockBadge" style="display:none;">ተቆልፏል</span>
       </div>
     </div>
     <div class="stats-bar">
@@ -335,7 +372,10 @@
   </div>
 
   <section id="lobby">
-    <div class="timer-bar">የመምረጫ ጊዜ፦ <span id="buyTimer">30</span>s</div>
+    <div class="timer-bar">
+      <div>የመምረጫ ጊዜ፦ <span id="buyTimer">30</span>s</div>
+      <div class="lock-pill" id="lobbyLockStatus">በመጠባበቅ ላይ</div>
+    </div>
     <div class="slots">
       <div class="slot" id="slot1">+ SLOT 1 EMPTY</div>
       <div class="slot" id="slot2">+ SLOT 2 EMPTY</div>
@@ -389,10 +429,11 @@
     const stakeEtb = Math.max(1, Number(params.get("room") || 10));
     const isFullHouseRoom = stakeEtb >= 50 || (params.get("rule") || "").toLowerCase() === "full";
     const ruleMode = isFullHouseRoom ? "full" : "1line";
-    const demoMode = params.get("demo") === "1";
+    const apiBase = (params.get("api") || "").trim().replace(/\/+$/, "");
 
     const user = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : {};
     const playerId = String(user.id || params.get("uid") || params.get("user_id") || "guest");
+    const numericPlayerId = Number.isFinite(Number(playerId)) ? Number(playerId) : 0;
     const playerName = user.first_name || "ተጫዋች";
 
     const balStorageKey = `fast_bingo_bal_v2_${playerId}_${stakeEtb}`;
@@ -439,6 +480,7 @@
     const selectedCards = [];
     const takenCards = new Map();
     let confirmedCardThisRound = null;
+    let isLocking = false;
 
     const gridEl = document.getElementById("grid");
     const confirmBtnEl = document.getElementById("confirmBtn");
@@ -449,6 +491,10 @@
     const selectedInfoEl = document.getElementById("selectedInfo");
     const splitNoteEl = document.getElementById("splitNote");
     const statusBannerEl = document.getElementById("statusBanner");
+    const lockBadgeEl = document.getElementById("lockBadge");
+    const lobbyLockStatusEl = document.getElementById("lobbyLockStatus");
+    const slot1El = document.getElementById("slot1");
+    const slot2El = document.getElementById("slot2");
     const toastEl = document.getElementById("toast");
 
     let toastTimer = null;
@@ -482,10 +528,15 @@
     }
 
     function renderSlots() {
-      document.getElementById("slot1").textContent = selectedCards[0]
-        ? `ካርቴላ #${selectedCards[0]} (ተመርጧል)`
-        : "+ SLOT 1 EMPTY";
-      document.getElementById("slot2").textContent = selectedCards[1]
+      slot1El.classList.toggle("confirmed", confirmedCardThisRound !== null);
+      if (confirmedCardThisRound !== null) {
+        slot1El.textContent = `✅ ካርቴላ #${confirmedCardThisRound} ተቆልፏል`;
+      } else {
+        slot1El.textContent = selectedCards[0]
+          ? `ካርቴላ #${selectedCards[0]} (ተመርጧል)`
+          : "+ SLOT 1 EMPTY";
+      }
+      slot2El.textContent = selectedCards[1]
         ? `ካርቴላ #${selectedCards[1]} (ተመርጧል)`
         : "+ SLOT 2 EMPTY";
     }
@@ -499,8 +550,23 @@
       prizeValueEl.textContent = `${prize} ብር`;
       balanceValueEl.textContent = currentBalance.toFixed(2);
       splitNoteEl.textContent = `ደራሽ (80%): ${prize} ብር | ባለቤት (20%): ${ownerCut} ብር`;
-      confirmBtnEl.disabled = currentBalance < stakeEtb || confirmedCardThisRound !== null;
+      confirmBtnEl.disabled = isLocking || currentBalance < stakeEtb || confirmedCardThisRound !== null;
       renderSlots();
+    }
+
+    function applyCardStates() {
+      gridEl.querySelectorAll(".card").forEach((node) => {
+        const num = Number(node.dataset.card);
+        node.classList.remove("taken", "mine");
+        const owner = takenCards.get(num);
+        if (owner !== undefined) {
+          if (String(owner) === String(playerId)) {
+            node.classList.add("mine");
+          } else {
+            node.classList.add("taken");
+          }
+        }
+      });
     }
 
     function clearSelectionOutline() {
@@ -514,6 +580,10 @@
       el.dataset.card = String(num);
 
       el.addEventListener("click", () => {
+        if (confirmedCardThisRound !== null) {
+          setBanner("ok", `✅ ካርቴላ #${confirmedCardThisRound} ተቆልፏል። ቆጠራውን በመጠበቅ ላይ...`);
+          return;
+        }
         if (takenCards.has(num)) {
           const msg = `ካርቴላ #${num} ተይዟል`;
           selectedInfoEl.textContent = msg;
@@ -535,9 +605,52 @@
       gridEl.appendChild(el);
     }
 
-    confirmBtnEl.addEventListener("click", () => {
+    async function lockCardOnServer(cardNum) {
+      if (!apiBase || numericPlayerId <= 0) {
+        return { mode: "local", ok: true };
+      }
+      const res = await fetch(`${apiBase}/api/card/lock`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          user_id: numericPlayerId,
+          room: stakeEtb,
+          card: cardNum
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 409) {
+        return { mode: "api", ok: false, data };
+      }
+      if (!res.ok || !data.ok) {
+        return { mode: "fallback", ok: true };
+      }
+      return { mode: "api", ok: true, data };
+    }
+
+    async function pollLockedCards() {
+      if (!apiBase) return;
+      try {
+        const res = await fetch(`${apiBase}/api/card/status?room=${encodeURIComponent(stakeEtb)}`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!data.ok || !Array.isArray(data.locked_cards)) return;
+        for (const item of data.locked_cards) {
+          const cNum = Number(item.card);
+          const uid = String(item.user_id);
+          if (cNum > 0 && !takenCards.has(cNum)) {
+            takenCards.set(cNum, uid);
+          }
+        }
+        applyCardStates();
+        updateStats();
+      } catch (_) {}
+    }
+
+    confirmBtnEl.addEventListener("click", async () => {
+      if (isLocking) return;
       if (confirmedCardThisRound !== null) {
-        setBanner("err", `⚠️ በዚህ ዙር ካርቴላ #${confirmedCardThisRound} አረጋግጠዋል።`);
+        setBanner("ok", `✅ ካርቴላ #${confirmedCardThisRound} ተረጋግጧል። ጨዋታው እስኪጀምር ይጠብቁ።`);
         return;
       }
       const cardToConfirm = selectedCards[selectedCards.length - 1];
@@ -554,37 +667,53 @@
         return;
       }
       if (currentBalance < stakeEtb) {
-        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)። Deposit ያድርጉ።`);
+        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)።`);
         showToast("ባላንስ የለህም");
         updateStats();
         return;
       }
 
-      syncBalanceStorage(currentBalance - stakeEtb);
-      confirmedCardThisRound = cardToConfirm;
-      takenCards.set(cardToConfirm, playerId);
-
-      const cardEl = gridEl.querySelector(`.card[data-card="${cardToConfirm}"]`);
-      if (cardEl) {
-        cardEl.classList.remove("selected");
-        cardEl.classList.add("taken");
-      }
-
-      selectedInfoEl.textContent = `ካርቴላ #${cardToConfirm} ተረጋግጧል`;
-      setBanner("ok", `✅ ጸድቋል! ካርቴላ #${cardToConfirm} ተረጋግጧል (ቀሪ: ${currentBalance.toFixed(2)} ብር)።`);
+      isLocking = true;
       updateStats();
 
-      if (tg) {
-        tg.sendData(JSON.stringify({
-          type: "select_card",
-          game: "Fast Bingo",
-          room: stakeEtb,
-          rule: ruleMode,
-          card: cardToConfirm,
-          player_id: playerId,
-          owner_share: getOwnerShare(takenCards.size)
-        }));
+      const result = await lockCardOnServer(cardToConfirm);
+      isLocking = false;
+
+      if (result.mode === "api" && !result.ok) {
+        const errCode = result.data && result.data.error;
+        if (errCode === "insufficient_balance") {
+          setBanner("err", "⚠️ በሰርቨር ላይ በቂ ባላንስ የለም። Deposit ያድርጉ።");
+        } else {
+          takenCards.set(cardToConfirm, (result.data && result.data.owner_user_id) || "other");
+          applyCardStates();
+          setBanner("err", `⚠️ ካርቴላ #${cardToConfirm} በሌላ ተጫዋች ተይዟል።`);
+        }
+        updateStats();
+        return;
       }
+
+      if (result.mode === "api" && result.data && typeof result.data.balance === "number") {
+        syncBalanceStorage(result.data.balance);
+      } else {
+        syncBalanceStorage(currentBalance - stakeEtb);
+      }
+
+      confirmedCardThisRound = cardToConfirm;
+      takenCards.set(cardToConfirm, playerId);
+      clearSelectionOutline();
+      applyCardStates();
+
+      lockBadgeEl.style.display = "inline-block";
+      lockBadgeEl.textContent = `ተቆልፏል #${cardToConfirm}`;
+      lobbyLockStatusEl.classList.add("active");
+      lobbyLockStatusEl.textContent = `ካርቴላ #${cardToConfirm} ተረጋግጧል — በመጠባበቅ ላይ`;
+
+      selectedInfoEl.textContent = `ካርቴላ #${cardToConfirm} ተቆልፎ ተረጋግጧል`;
+      setBanner(
+        "ok",
+        `✅ ተረጋግጧል! ካርቴላ #${cardToConfirm} ተቆልፏል (ቀሪ: ${currentBalance.toFixed(2)} ብር)። ቆጠራው ሲያልቅ ይጀምራል።`
+      );
+      updateStats();
     });
 
     document.getElementById("withdrawBtn").addEventListener("click", () => {
@@ -678,6 +807,7 @@
     let buySec = 30;
     let buyInterval = null;
     let callerInterval = null;
+    let pollInterval = null;
 
     function startBuyTimer() {
       if (buyInterval) {
@@ -693,6 +823,10 @@
         if (buySec <= 0) {
           clearInterval(buyInterval);
           buyInterval = null;
+          if (pollInterval) {
+            clearInterval(pollInterval);
+            pollInterval = null;
+          }
           startLiveCall();
         }
       }, 1000);
@@ -777,18 +911,6 @@
           `<div>• የባለቤት ድርሻ (20%): <strong>${ownerCut} ብር</strong></div>` +
           `<div style="margin-top:4px;color:#334155">የተነኩ ቁጥሮች: ${hitNums.slice(0, 12).join(", ") || "-"}</div>`;
         document.getElementById("winnerCardLabel").textContent = `CARD #${confirmedCardThisRound}`;
-
-        if (tg && !demoMode) {
-          tg.sendData(JSON.stringify({
-            type: "win_payout",
-            game: "Fast Bingo",
-            room: stakeEtb,
-            rule: ruleMode,
-            prize: totalDerash,
-            card: confirmedCardThisRound,
-            player_id: playerId
-          }));
-        }
       } else {
         document.getElementById("winnerHeadline").textContent =
           confirmedCardThisRound === null
@@ -825,6 +947,8 @@
     }
 
     updateStats();
+    pollLockedCards();
+    pollInterval = setInterval(pollLockedCards, 3000);
     startBuyTimer();
   </script>
 </body>
