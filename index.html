@@ -96,7 +96,7 @@
       font-size: 13px;
       cursor: pointer;
     }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     .btn-primary { background: var(--green); color: #052e16; }
     .btn-warn { background: var(--gold); color: #1f1300; }
     .selected-info {
@@ -114,24 +114,27 @@
     }
     .status-banner {
       display: none;
-      margin-top: 8px;
-      padding: 9px 12px;
+      margin-top: 10px;
+      padding: 12px 14px;
       border-radius: 10px;
       text-align: center;
-      font-size: 13px;
-      font-weight: 800;
+      font-size: 15px;
+      font-weight: 900;
+      letter-spacing: 0.2px;
     }
     .status-banner.ok {
       display: block;
-      background: #065f46;
-      color: #d1fae5;
-      border: 2px solid #22c55e;
+      background: #16a34a;
+      color: #ffffff;
+      border: 2px solid #86efac;
+      border-left: 7px solid #052e16;
     }
     .status-banner.err {
       display: block;
-      background: #7f1d1d;
-      color: #fee2e2;
-      border: 2px solid var(--red);
+      background: #dc2626;
+      color: #ffffff;
+      border: 2px solid #fca5a5;
+      border-left: 7px solid #450a0a;
     }
 
     /* Lobby */
@@ -368,7 +371,7 @@
     </div>
     <div class="selected-info" id="selectedInfo">የተመረጠ ካርቴላ: የለም</div>
     <div class="split-note" id="splitNote">80% ሽልማት | 20% የባለቤት ድርሻ</div>
-    <div class="status-banner" id="statusBanner"></div>
+    <div class="status-banner" id="statusBanner" aria-live="polite"></div>
   </div>
 
   <section id="lobby">
@@ -418,6 +421,7 @@
     const TOTAL_CARDS = 1000;
     const PRIZE_RATIO = 0.8;
     const OWNER_RATIO = 0.2;
+    const LOCK_TIMEOUT_MS = 8000;
 
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) {
@@ -581,13 +585,13 @@
 
       el.addEventListener("click", () => {
         if (confirmedCardThisRound !== null) {
-          setBanner("ok", `✅ ካርቴላ #${confirmedCardThisRound} ተቆልፏል። ቆጠራውን በመጠበቅ ላይ...`);
+          setBanner("ok", `ተረጋግጧል — ካርቴላ #${confirmedCardThisRound} ተቆልፏል። ቆጠራውን በመጠበቅ ላይ...`);
           return;
         }
         if (takenCards.has(num)) {
           const msg = `ካርቴላ #${num} ተይዟል`;
           selectedInfoEl.textContent = msg;
-          setBanner("err", `⚠️ ${msg}`);
+          setBanner("err", `አልተረጋገጠም — ${msg}`);
           showToast(msg);
           return;
         }
@@ -609,23 +613,37 @@
       if (!apiBase || numericPlayerId <= 0) {
         return { mode: "local", ok: true };
       }
-      const res = await fetch(`${apiBase}/api/card/lock`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          user_id: numericPlayerId,
-          room: stakeEtb,
-          card: cardNum
-        })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 409) {
-        return { mode: "api", ok: false, data };
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), LOCK_TIMEOUT_MS);
+      try {
+        const res = await fetch(`${apiBase}/api/card/lock`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            user_id: numericPlayerId,
+            room: stakeEtb,
+            card: cardNum,
+            initData: tg ? tg.initData || "" : ""
+          }),
+          signal: controller.signal
+        });
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 409) {
+          return { mode: "api", ok: false, data };
+        }
+        if (!res.ok || !data.ok) {
+          return { mode: "error", ok: false, data };
+        }
+        return { mode: "api", ok: true, data };
+      } catch (err) {
+        return {
+          mode: "error",
+          ok: false,
+          data: { error: err && err.name === "AbortError" ? "timeout" : "network" }
+        };
+      } finally {
+        clearTimeout(timeoutId);
       }
-      if (!res.ok || !data.ok) {
-        return { mode: "fallback", ok: true };
-      }
-      return { mode: "api", ok: true, data };
     }
 
     async function pollLockedCards() {
@@ -649,25 +667,29 @@
 
     confirmBtnEl.addEventListener("click", async () => {
       if (isLocking) return;
+
       if (confirmedCardThisRound !== null) {
-        setBanner("ok", `✅ ካርቴላ #${confirmedCardThisRound} ተረጋግጧል። ጨዋታው እስኪጀምር ይጠብቁ።`);
+        setBanner("ok", `ተረጋግጧል — ካርቴላ #${confirmedCardThisRound} ተረጋግጧል። ጨዋታው እስኪጀምር ይጠብቁ።`);
         return;
       }
+
       const cardToConfirm = selectedCards[selectedCards.length - 1];
       if (!cardToConfirm) {
         selectedInfoEl.textContent = "መጀመሪያ ካርቴላ ቁጥር ይምረጡ";
-        setBanner("err", "⚠️ መጀመሪያ ካርቴላ ቁጥር ይምረጡ!");
+        setBanner("err", "አልተረጋገጠም — መጀመሪያ ካርቴላ ቁጥር ይምረጡ።");
         return;
       }
+
       if (takenCards.has(cardToConfirm)) {
         const msg = `ካርቴላ #${cardToConfirm} ተይዟል`;
         selectedInfoEl.textContent = msg;
-        setBanner("err", `⚠️ ${msg}`);
+        setBanner("err", `አልተረጋገጠም — ${msg}።`);
         showToast(msg);
         return;
       }
+
       if (currentBalance < stakeEtb) {
-        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)።`);
+        setBanner("err", `አልተረጋገጠም — ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)።`);
         showToast("ባላንስ የለህም");
         updateStats();
         return;
@@ -676,18 +698,33 @@
       isLocking = true;
       updateStats();
 
-      const result = await lockCardOnServer(cardToConfirm);
-      isLocking = false;
+      let result;
+      try {
+        result = await lockCardOnServer(cardToConfirm);
+      } catch (_) {
+        result = { mode: "error", ok: false, data: { error: "network" } };
+      } finally {
+        isLocking = false;
+      }
 
       if (result.mode === "api" && !result.ok) {
         const errCode = result.data && result.data.error;
         if (errCode === "insufficient_balance") {
-          setBanner("err", "⚠️ በሰርቨር ላይ በቂ ባላንስ የለም። Deposit ያድርጉ።");
+          setBanner("err", "አልተረጋገጠም — በሰርቨር ላይ በቂ ባላንስ የለም። Deposit ያድርጉ።");
         } else {
           takenCards.set(cardToConfirm, (result.data && result.data.owner_user_id) || "other");
           applyCardStates();
-          setBanner("err", `⚠️ ካርቴላ #${cardToConfirm} በሌላ ተጫዋች ተይዟል።`);
+          setBanner("err", `አልተረጋገጠም — ካርቴላ #${cardToConfirm} በሌላ ተጫዋች ተይዟል።`);
         }
+        updateStats();
+        return;
+      }
+
+      if (result.mode === "error") {
+        const errCode = result.data && result.data.error;
+        const reason = errCode === "timeout" ? "የሰርቨር መዘግየት" : "የግንኙነት ችግር";
+        setBanner("err", `አልተረጋገጠም — ${reason}፣ እንደገና ይሞክሩ።`);
+        showToast("እንደገና ይሞክሩ");
         updateStats();
         return;
       }
@@ -711,7 +748,7 @@
       selectedInfoEl.textContent = `ካርቴላ #${cardToConfirm} ተቆልፎ ተረጋግጧል`;
       setBanner(
         "ok",
-        `✅ ተረጋግጧል! ካርቴላ #${cardToConfirm} ተቆልፏል (ቀሪ: ${currentBalance.toFixed(2)} ብር)። ቆጠራው ሲያልቅ ይጀምራል።`
+        `ተረጋግጧል — ካርቴላ #${cardToConfirm} ተቆልፏል (ቀሪ: ${currentBalance.toFixed(2)} ብር)።`
       );
       updateStats();
     });
@@ -722,7 +759,7 @@
 
       const amount = Math.floor(currentBalance);
       if (amount <= 0) {
-        setBanner("err", "⚠️ ባላንስ የለህም! ለWithdraw የሚበቃ ሂሳብ የለዎትም።");
+        setBanner("err", "አልተረጋገጠም — ለWithdraw የሚበቃ ሂሳብ የለዎትም።");
         return;
       }
 
