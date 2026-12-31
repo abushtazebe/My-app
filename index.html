@@ -422,6 +422,7 @@
     const PRIZE_RATIO = 0.8;
     const OWNER_RATIO = 0.2;
     const LOCK_TIMEOUT_MS = 8000;
+    const BUY_SECONDS_DEFAULT = 30;
 
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) {
@@ -545,6 +546,20 @@
         : "+ SLOT 2 EMPTY";
     }
 
+    function enforceBalanceLock() {
+      const storedRaw = localStorage.getItem(balStorageKey);
+      const storedNum = storedRaw !== null && Number.isFinite(Number(storedRaw)) ? Math.max(0, Number(storedRaw)) : currentBalance;
+      currentBalance = storedNum;
+      balanceValueEl.textContent = currentBalance.toFixed(2);
+
+      const hasEnough = currentBalance >= stakeEtb;
+      confirmBtnEl.disabled = isLocking || !hasEnough || confirmedCardThisRound !== null;
+
+      if (!hasEnough && confirmedCardThisRound === null) {
+        setBanner("err", `አልተረጋገጠም — ባላንስ በቂ አይደለም (${currentBalance.toFixed(2)} / ${stakeEtb} ብር)።`);
+      }
+    }
+
     function updateStats() {
       const count = takenCards.size;
       const prize = getPrizeAmount(count);
@@ -554,8 +569,8 @@
       prizeValueEl.textContent = `${prize} ብር`;
       balanceValueEl.textContent = currentBalance.toFixed(2);
       splitNoteEl.textContent = `ደራሽ (80%): ${prize} ብር | ባለቤት (20%): ${ownerCut} ብር`;
-      confirmBtnEl.disabled = isLocking || currentBalance < stakeEtb || confirmedCardThisRound !== null;
       renderSlots();
+      enforceBalanceLock();
     }
 
     function applyCardStates() {
@@ -668,6 +683,15 @@
     confirmBtnEl.addEventListener("click", async () => {
       if (isLocking) return;
 
+      enforceBalanceLock();
+      if (currentBalance < stakeEtb) {
+        const msg = `አልተረጋገጠም — ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)።`;
+        selectedInfoEl.textContent = "ባላንስ በቂ አይደለም";
+        setBanner("err", msg);
+        showToast("ባላንስ የለህም");
+        return;
+      }
+
       if (confirmedCardThisRound !== null) {
         setBanner("ok", `ተረጋግጧል — ካርቴላ #${confirmedCardThisRound} ተረጋግጧል። ጨዋታው እስኪጀምር ይጠብቁ።`);
         return;
@@ -685,13 +709,6 @@
         selectedInfoEl.textContent = msg;
         setBanner("err", `አልተረጋገጠም — ${msg}።`);
         showToast(msg);
-        return;
-      }
-
-      if (currentBalance < stakeEtb) {
-        setBanner("err", `አልተረጋገጠም — ${stakeEtb} ብር ያስፈልጋል (ሂሳብ: ${currentBalance.toFixed(2)} ብር)።`);
-        showToast("ባላንስ የለህም");
-        updateStats();
         return;
       }
 
@@ -797,33 +814,38 @@
     }
 
     // 5x5 Player Card
-    const cardNums = [];
-    for (let c = 0; c < 5; c++) {
-      const pool = Array.from({ length: 15 }, (_, k) => cols[c].start + k);
-      pool.sort(() => Math.random() - 0.5);
-      cardNums.push(pool.slice(0, 5));
-    }
     const playerCard = document.getElementById("playerCard");
-    const cardGrid = [];
-    for (let r = 0; r < 5; r++) {
-      const row = [];
+    let cardGrid = [];
+    function buildPlayerCard() {
+      playerCard.innerHTML = "";
+      cardGrid = [];
+      const cardNums = [];
       for (let c = 0; c < 5; c++) {
-        const d = document.createElement("div");
-        d.className = "mcell";
-        const isFree = r === 2 && c === 2;
-        if (isFree) {
-          d.textContent = "★";
-          d.classList.add("free");
-          row.push({ val: null, free: true, hit: true, el: d });
-        } else {
-          const val = cardNums[c][r];
-          d.textContent = String(val);
-          row.push({ val, free: false, hit: false, el: d });
-        }
-        playerCard.appendChild(d);
+        const pool = Array.from({ length: 15 }, (_, k) => cols[c].start + k);
+        pool.sort(() => Math.random() - 0.5);
+        cardNums.push(pool.slice(0, 5));
       }
-      cardGrid.push(row);
+      for (let r = 0; r < 5; r++) {
+        const row = [];
+        for (let c = 0; c < 5; c++) {
+          const d = document.createElement("div");
+          d.className = "mcell";
+          const isFree = r === 2 && c === 2;
+          if (isFree) {
+            d.textContent = "★";
+            d.classList.add("free");
+            row.push({ val: null, free: true, hit: true, el: d });
+          } else {
+            const val = cardNums[c][r];
+            d.textContent = String(val);
+            row.push({ val, free: false, hit: false, el: d });
+          }
+          playerCard.appendChild(d);
+        }
+        cardGrid.push(row);
+      }
     }
+    buildPlayerCard();
 
     function checkBingoWin() {
       if (confirmedCardThisRound === null) return false;
@@ -841,7 +863,7 @@
       return false;
     }
 
-    let buySec = 30;
+    let buySec = BUY_SECONDS_DEFAULT;
     let buyInterval = null;
     let callerInterval = null;
     let pollInterval = null;
@@ -923,6 +945,37 @@
       }, callIntervalMs);
     }
 
+    function resetForNextRound() {
+      confirmedCardThisRound = null;
+      selectedCards.length = 0;
+      takenCards.clear();
+      clearSelectionOutline();
+      applyCardStates();
+      buildPlayerCard();
+
+      Object.values(cellsByNum).forEach((cell) => cell.classList.remove("called"));
+      document.getElementById("ballsValue").textContent = "0/75";
+      document.getElementById("ballRing").textContent = "--";
+      document.getElementById("recentPills").innerHTML = "";
+
+      lockBadgeEl.style.display = "none";
+      lockBadgeEl.textContent = "";
+      lobbyLockStatusEl.classList.remove("active");
+      lobbyLockStatusEl.textContent = "በመጠባበቅ ላይ";
+      selectedInfoEl.textContent = "የተመረጠ ካርቴላ: የለም";
+
+      document.getElementById("live").style.display = "none";
+      document.getElementById("lobby").style.display = "block";
+      document.getElementById("winnerModal").style.display = "none";
+
+      buySec = BUY_SECONDS_DEFAULT;
+      updateStats();
+      pollLockedCards();
+      if (pollInterval) clearInterval(pollInterval);
+      pollInterval = setInterval(pollLockedCards, 3000);
+      startBuyTimer();
+    }
+
     function finishRound(wonByPlayer) {
       const modal = document.getElementById("winnerModal");
       const count = takenCards.size;
@@ -978,10 +1031,23 @@
         fillEl.style.width = `${Math.max(0, (sec / 11) * 100)}%`;
         if (sec <= 0) {
           clearInterval(t);
-          location.reload();
+          resetForNextRound();
+          try {
+            location.reload();
+          } catch (_) {}
         }
       }, 1000);
     }
+
+    window.addEventListener("pageshow", () => {
+      enforceBalanceLock();
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) {
+        enforceBalanceLock();
+      }
+    });
 
     updateStats();
     pollLockedCards();
