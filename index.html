@@ -580,15 +580,29 @@
       }
     }
 
-    let buySec = 16;
-    const buyInterval = setInterval(() => {
-      buySec -= 1;
-      document.getElementById("buyTimer").textContent = Math.max(0, buySec);
-      if (buySec <= 0) {
+    let buySec = 30;
+    let buyInterval = null;
+
+    function startBuyTimer() {
+      if (buyInterval) {
         clearInterval(buyInterval);
-        startLiveCall();
+        buyInterval = null;
       }
-    }, 1000);
+      const timerEl = document.getElementById("buyTimer");
+      timerEl.textContent = String(buySec);
+
+      buyInterval = setInterval(() => {
+        buySec -= 1;
+        timerEl.textContent = String(Math.max(0, buySec));
+        if (buySec <= 0) {
+          clearInterval(buyInterval);
+          buyInterval = null;
+          startLiveCall();
+        }
+      }, 1000);
+    }
+
+    startBuyTimer();
 
     function startLiveCall() {
       document.getElementById("lobby").style.display = "none";
