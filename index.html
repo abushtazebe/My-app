@@ -44,8 +44,10 @@
       justify-content: space-between;
       align-items: center;
       margin-bottom: 8px;
+      gap: 8px;
     }
     .title-row h2 { margin: 0; font-size: 17px; }
+    .badges { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     .badge {
       background: #1e293b;
       color: #fde047;
@@ -54,6 +56,11 @@
       padding: 3px 10px;
       font-size: 12px;
       font-weight: 700;
+    }
+    .badge.rule {
+      background: #172554;
+      color: #93c5fd;
+      border-color: #3b82f6;
     }
     .stats-bar {
       display: grid;
@@ -84,6 +91,7 @@
       font-size: 13px;
       cursor: pointer;
     }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-primary { background: var(--green); color: #052e16; }
     .btn-warn { background: var(--gold); color: #1f1300; }
     .selected-info {
@@ -93,14 +101,20 @@
       text-align: center;
       min-height: 18px;
     }
+    .split-note {
+      margin-top: 4px;
+      font-size: 11px;
+      color: #94a3b8;
+      text-align: center;
+    }
     .status-banner {
       display: none;
       margin-top: 8px;
       padding: 9px 12px;
       border-radius: 10px;
       text-align: center;
-      font-size: 14px;
-      font-weight: 900;
+      font-size: 13px;
+      font-weight: 800;
     }
     .status-banner.ok {
       display: block;
@@ -223,11 +237,11 @@
       max-width: 220px;
       margin: 8px auto 0;
     }
-    .mcell { padding: 6px 0; border-radius: 5px; background: #e2e8f0; font-size: 11px; font-weight: 700; }
+    .mcell { padding: 6px 0; border-radius: 5px; background: #e2e8f0; font-size: 11px; font-weight: 700; color: #0f172a; }
     .mcell.hit { background: #16a34a; color: #fff; }
     .mcell.free { background: var(--gold); color: #111; }
 
-    /* Winner Modal */
+    /* Result Modal */
     #winnerModal {
       display: none;
       position: fixed;
@@ -288,7 +302,10 @@
   <div class="top">
     <div class="title-row">
       <h2 id="brandTitle">Fast Bingo</h2>
-      <span class="badge" id="roomBadge">1-1000</span>
+      <div class="badges">
+        <span class="badge" id="roomBadge">ROOM 10 ETB</span>
+        <span class="badge rule" id="ruleBadge">1 መስመር ዝግ</span>
+      </div>
     </div>
     <div class="stats-bar">
       <div class="stat-box">
@@ -313,6 +330,7 @@
       <button class="btn-warn" id="withdrawBtn" type="button">Withdraw ጠይቅ</button>
     </div>
     <div class="selected-info" id="selectedInfo">የተመረጠ ካርቴላ: የለም</div>
+    <div class="split-note" id="splitNote">80% ሽልማት | 20% የባለቤት ድርሻ</div>
     <div class="status-banner" id="statusBanner"></div>
   </div>
 
@@ -343,11 +361,11 @@
   <div id="winnerModal">
     <div class="modal-box">
       <div class="trophy">🏆</div>
-      <div class="winner-banner" id="winnerHeadline">THE WINNER</div>
+      <div class="winner-banner" id="winnerHeadline">ውጤት</div>
       <div class="winner-sub" id="winnerIds">ID: ---</div>
       <div class="prize" id="winnerPrize">0 ብር</div>
       <div class="winners-list" id="winnersList"></div>
-      <div style="font-size:12px;color:#475569" id="winnerCardLabel">CARD #101</div>
+      <div style="font-size:12px;color:#475569" id="winnerCardLabel">CARD #---</div>
       <div class="mini-card" id="winnerCardGrid"></div>
       <div style="font-size:11px;margin-top:8px;font-weight:700">NEXT ROUND: <span id="nextSec">11</span>s</div>
       <div class="next-bar"><div class="next-fill" id="nextFill"></div></div>
@@ -369,28 +387,49 @@
 
     const params = new URLSearchParams(location.search);
     const stakeEtb = Math.max(1, Number(params.get("room") || 10));
-    const initialBal = Number(params.get("bal") ?? params.get("balance") ?? 0);
-    let currentBalance = Number.isFinite(initialBal) ? initialBal : 0;
-
-    const isSuper = stakeEtb >= 50;
-    const callIntervalMs = isSuper ? 1200 : 1800;
+    const isFullHouseRoom = stakeEtb >= 50 || (params.get("rule") || "").toLowerCase() === "full";
+    const ruleMode = isFullHouseRoom ? "full" : "1line";
+    const demoMode = params.get("demo") === "1";
 
     const user = tg && tg.initDataUnsafe && tg.initDataUnsafe.user ? tg.initDataUnsafe.user : {};
     const playerId = String(user.id || params.get("uid") || params.get("user_id") || "guest");
     const playerName = user.first_name || "ተጫዋች";
 
-    document.getElementById("brandTitle").textContent = isSuper ? "Super Fast Bingo" : "Fast Bingo";
-    document.getElementById("roomBadge").textContent = isSuper ? "SUPER 50 ETB" : `ROOM ${stakeEtb} ETB`;
+    const balStorageKey = `fast_bingo_bal_${playerId}_${stakeEtb}`;
+    const urlBal = Number(params.get("bal") ?? params.get("balance") ?? NaN);
+    const savedBal = Number(sessionStorage.getItem(balStorageKey) ?? NaN);
+
+    let currentBalance = 0;
+    if (Number.isFinite(urlBal) && urlBal > 0) {
+      currentBalance = urlBal;
+      sessionStorage.setItem(balStorageKey, String(currentBalance));
+    } else if (Number.isFinite(savedBal)) {
+      currentBalance = savedBal;
+    } else if (Number.isFinite(urlBal)) {
+      currentBalance = urlBal;
+    }
+
+    const callIntervalMs = isFullHouseRoom ? 1200 : 1800;
+
+    document.getElementById("brandTitle").textContent = isFullHouseRoom ? "Super Fast Bingo" : "Fast Bingo";
+    document.getElementById("roomBadge").textContent = isFullHouseRoom ? "SUPER 50 ETB" : `ROOM ${stakeEtb} ETB`;
+    document.getElementById("ruleBadge").textContent = isFullHouseRoom ? "ሙሉ ዝግ (FULL)" : "1 መስመር ዝግ (1LINE)";
+    document.getElementById("statusMsg").textContent = isFullHouseRoom
+      ? "CALLING (ሙሉ ዝግ)..."
+      : "CALLING (1 መስመር ዝግ)...";
 
     const selectedCards = [];
     const takenCards = new Map();
+    let confirmedCardThisRound = null;
 
     const gridEl = document.getElementById("grid");
+    const confirmBtnEl = document.getElementById("confirmBtn");
     const playersLabelEl = document.getElementById("playersLabel");
     const playersValueEl = document.getElementById("playersValue");
     const prizeValueEl = document.getElementById("prizeValue");
     const balanceValueEl = document.getElementById("balanceValue");
     const selectedInfoEl = document.getElementById("selectedInfo");
+    const splitNoteEl = document.getElementById("splitNote");
     const statusBannerEl = document.getElementById("statusBanner");
     const toastEl = document.getElementById("toast");
 
@@ -407,12 +446,16 @@
       statusBannerEl.textContent = text;
     }
 
+    function getPoolTotal(count) {
+      return count * stakeEtb;
+    }
+
     function getPrizeAmount(count) {
-      return Math.floor(count * stakeEtb * PRIZE_RATIO);
+      return Math.floor(getPoolTotal(count) * PRIZE_RATIO);
     }
 
     function getOwnerShare(count) {
-      return Math.floor(count * stakeEtb * OWNER_RATIO);
+      return Math.floor(getPoolTotal(count) * OWNER_RATIO);
     }
 
     function renderSlots() {
@@ -427,11 +470,13 @@
     function updateStats() {
       const count = takenCards.size;
       const prize = getPrizeAmount(count);
+      const ownerCut = getOwnerShare(count);
       playersLabelEl.textContent = `የሰው ብዛት (${count})`;
       playersValueEl.textContent = String(count);
       prizeValueEl.textContent = `${prize} ብር`;
       balanceValueEl.textContent = currentBalance.toFixed(2);
-      document.getElementById("winnerPrize").textContent = `${prize} ብር`;
+      splitNoteEl.textContent = `ደራሽ (80%): ${prize} ብር | ባለቤት (20%): ${ownerCut} ብር`;
+      confirmBtnEl.disabled = currentBalance < stakeEtb || confirmedCardThisRound !== null;
       renderSlots();
     }
 
@@ -467,7 +512,11 @@
       gridEl.appendChild(el);
     }
 
-    document.getElementById("confirmBtn").addEventListener("click", () => {
+    confirmBtnEl.addEventListener("click", () => {
+      if (confirmedCardThisRound !== null) {
+        setBanner("err", `⚠️ በዚህ ዙር ካርቴላ #${confirmedCardThisRound} አረጋግጠዋል።`);
+        return;
+      }
       const cardToConfirm = selectedCards[selectedCards.length - 1];
       if (!cardToConfirm) {
         selectedInfoEl.textContent = "መጀመሪያ ካርቴላ ቁጥር ይምረጡ";
@@ -482,12 +531,15 @@
         return;
       }
       if (currentBalance < stakeEtb) {
-        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (አሁን: ${currentBalance.toFixed(2)} ብር)`);
+        setBanner("err", `⚠️ ባላንስ የለህም! ${stakeEtb} ብር ያስፈልጋል (አሁን: ${currentBalance.toFixed(2)} ብር)። Deposit ያድርጉ።`);
         showToast("ባላንስ የለህም");
+        updateStats();
         return;
       }
 
       currentBalance -= stakeEtb;
+      sessionStorage.setItem(balStorageKey, String(currentBalance));
+      confirmedCardThisRound = cardToConfirm;
       takenCards.set(cardToConfirm, playerId);
 
       const cardEl = gridEl.querySelector(`.card[data-card="${cardToConfirm}"]`);
@@ -505,6 +557,7 @@
           type: "select_card",
           game: "Fast Bingo",
           room: stakeEtb,
+          rule: ruleMode,
           card: cardToConfirm,
           player_id: playerId,
           owner_share: getOwnerShare(takenCards.size)
@@ -549,7 +602,7 @@
         const num = cols[c].start + r;
         const div = document.createElement("div");
         div.className = "cell";
-        div.textContent = num;
+        div.textContent = String(num);
         cellsByNum[num] = div;
         bingoBoard.appendChild(div);
       }
@@ -563,25 +616,46 @@
       cardNums.push(pool.slice(0, 5));
     }
     const playerCard = document.getElementById("playerCard");
-    const cardCells = [];
+    const cardGrid = [];
     for (let r = 0; r < 5; r++) {
+      const row = [];
       for (let c = 0; c < 5; c++) {
         const d = document.createElement("div");
         d.className = "mcell";
-        if (r === 2 && c === 2) {
+        const isFree = r === 2 && c === 2;
+        if (isFree) {
           d.textContent = "★";
           d.classList.add("free");
+          row.push({ val: null, free: true, hit: true, el: d });
         } else {
           const val = cardNums[c][r];
-          d.textContent = val;
-          cardCells.push({ val, el: d });
+          d.textContent = String(val);
+          row.push({ val, free: false, hit: false, el: d });
         }
         playerCard.appendChild(d);
       }
+      cardGrid.push(row);
+    }
+
+    function checkBingoWin() {
+      if (confirmedCardThisRound === null) return false;
+      if (ruleMode === "full") {
+        return cardGrid.every((row) => row.every((cell) => cell.hit));
+      }
+      for (let r = 0; r < 5; r++) {
+        if (cardGrid[r].every((cell) => cell.hit)) return true;
+      }
+      for (let c = 0; c < 5; c++) {
+        if (cardGrid.every((row) => row[c].hit)) return true;
+      }
+      if ([0, 1, 2, 3, 4].every((i) => cardGrid[i][i].hit)) return true;
+      if ([0, 1, 2, 3, 4].every((i) => cardGrid[i][4 - i].hit)) return true;
+      return false;
     }
 
     let buySec = 30;
     let buyInterval = null;
+    let callerInterval = null;
 
     function startBuyTimer() {
       if (buyInterval) {
@@ -602,8 +676,6 @@
       }, 1000);
     }
 
-    startBuyTimer();
-
     function startLiveCall() {
       document.getElementById("lobby").style.display = "none";
       document.getElementById("live").style.display = "block";
@@ -612,16 +684,14 @@
       const pool = Array.from({ length: 75 }, (_, i) => i + 1).sort(() => Math.random() - 0.5);
       let idx = 0;
       const recent = [];
+      const maxCalls = isFullHouseRoom ? 75 : 35;
 
-      const caller = setInterval(() => {
-        if (idx >= pool.length || idx >= 24) {
-          clearInterval(caller);
-          const cardNo = selectedCards[0] || 258;
-          const winners = [{ name: playerName, id: playerId, card: cardNo }];
-          if (params.get("multi") === "1") {
-            winners.push({ name: "ዳዊት", id: "ID-9042", card: 112 });
-          }
-          showWinners(winners);
+      if (callerInterval) clearInterval(callerInterval);
+      callerInterval = setInterval(() => {
+        if (idx >= pool.length || idx >= maxCalls) {
+          clearInterval(callerInterval);
+          callerInterval = null;
+          finishRound(false);
           return;
         }
         const num = pool[idx++];
@@ -636,45 +706,95 @@
         setTimeout(() => ring.classList.remove("pulse"), 220);
 
         if (cellsByNum[num]) cellsByNum[num].classList.add("called");
-        cardCells.forEach((x) => { if (x.val === num) x.el.classList.add("hit"); });
+        for (let r = 0; r < 5; r++) {
+          for (let c = 0; c < 5; c++) {
+            const cell = cardGrid[r][c];
+            if (!cell.free && cell.val === num) {
+              cell.hit = true;
+              cell.el.classList.add("hit");
+            }
+          }
+        }
 
         recent.unshift({ label, color: col.color });
         if (recent.length > 3) recent.pop();
         document.getElementById("recentPills").innerHTML = recent
           .map((p) => `<span class="pill" style="background:${p.color}">${p.label}</span>`)
           .join("");
+
+        if (checkBingoWin()) {
+          clearInterval(callerInterval);
+          callerInterval = null;
+          finishRound(true);
+        }
       }, callIntervalMs);
     }
 
-    function showWinners(winners) {
+    function finishRound(wonByPlayer) {
       const modal = document.getElementById("winnerModal");
-      const totalDerash = getPrizeAmount(Math.max(takenCards.size, 1));
-      const share = Math.floor(totalDerash / winners.length);
-      const namesText = winners.map((w) => w.name).join(" እና ");
+      const count = takenCards.size;
+      const totalDerash = getPrizeAmount(count);
+      const ownerCut = getOwnerShare(count);
+      const hitNums = [];
+      for (let r = 0; r < 5; r++) {
+        for (let c = 0; c < 5; c++) {
+          if (!cardGrid[r][c].free && cardGrid[r][c].hit) hitNums.push(cardGrid[r][c].val);
+        }
+      }
 
-      document.getElementById("winnerHeadline").textContent =
-        winners.length > 1 ? `🏆 ${namesText} አሸነፉ!` : `🏆 THE WINNER — ${namesText}`;
-      document.getElementById("winnerIds").textContent =
-        winners.map((w) => `${w.name} (ID: ${w.id})`).join(" | ");
-      document.getElementById("winnerPrize").textContent = `${totalDerash} ብር`;
+      if (wonByPlayer && confirmedCardThisRound !== null) {
+        currentBalance += totalDerash;
+        sessionStorage.setItem(balStorageKey, String(currentBalance));
+        updateStats();
 
-      const hitNums = cardCells.filter((x) => x.el.classList.contains("hit")).map((x) => x.val);
-      document.getElementById("winnersList").innerHTML =
-        winners.map((w) => `<div>• <strong>${w.name}</strong> (ID: ${w.id}) — ካርቴላ #${w.card} — ድርሻ: <strong>${share} ብር</strong></div>`).join("") +
-        `<div style="margin-top:4px;color:#334155">የተነኩ ቁጥሮች: ${hitNums.slice(0, 12).join(", ") || "-"}</div>`;
+        const ruleLabel = isFullHouseRoom ? "ሙሉ ዝግ (FULL)" : "1 መስመር ዝግ (1LINE)";
+        document.getElementById("winnerHeadline").textContent = `🏆 BINGO (${ruleLabel})! ${playerName} አሸነፈ`;
+        document.getElementById("winnerIds").textContent = `${playerName} (ID: ${playerId})`;
+        document.getElementById("winnerPrize").textContent = `${totalDerash} ብር`;
+        document.getElementById("winnersList").innerHTML =
+          `<div>• <strong>${playerName}</strong> — ካርቴላ #${confirmedCardThisRound} — ሽልማት (80%): <strong>${totalDerash} ብር</strong></div>` +
+          `<div>• የባለቤት ድርሻ (20%): <strong>${ownerCut} ብር</strong></div>` +
+          `<div style="margin-top:4px;color:#334155">የተነኩ ቁጥሮች: ${hitNums.slice(0, 12).join(", ") || "-"}</div>`;
+        document.getElementById("winnerCardLabel").textContent = `CARD #${confirmedCardThisRound}`;
 
-      document.getElementById("winnerCardLabel").textContent = `CARD #${winners[0].card}`;
+        if (tg && !demoMode) {
+          tg.sendData(JSON.stringify({
+            type: "win_payout",
+            game: "Fast Bingo",
+            room: stakeEtb,
+            rule: ruleMode,
+            prize: totalDerash,
+            card: confirmedCardThisRound,
+            player_id: playerId
+          }));
+        }
+      } else {
+        document.getElementById("winnerHeadline").textContent =
+          confirmedCardThisRound === null
+            ? "ዙሩ ተጠናቋል (ካርቴላ አልተረጋገጠም)"
+            : isFullHouseRoom
+              ? "በዚህ ዙር ሙሉ ዝግ አልተሟላም"
+              : "በዚህ ዙር 1 መስመር ዝግ አልተሟላም";
+        document.getElementById("winnerIds").textContent = `ID: ${playerId}`;
+        document.getElementById("winnerPrize").textContent = "0 ብር";
+        document.getElementById("winnersList").innerHTML =
+          `<div>• የባለቤት ድርሻ (20%): <strong>${ownerCut} ብር</strong></div>` +
+          `<div style="margin-top:4px;color:#334155">የተነኩ ቁጥሮች: ${hitNums.slice(0, 12).join(", ") || "-"}</div>`;
+        document.getElementById("winnerCardLabel").textContent =
+          confirmedCardThisRound ? `CARD #${confirmedCardThisRound}` : "CARD #---";
+      }
+
       document.getElementById("winnerCardGrid").innerHTML = playerCard.innerHTML;
       modal.style.display = "flex";
 
       let sec = 11;
       const fillEl = document.getElementById("nextFill");
-      document.getElementById("nextSec").textContent = sec;
+      document.getElementById("nextSec").textContent = String(sec);
       fillEl.style.width = "100%";
 
       const t = setInterval(() => {
         sec -= 1;
-        document.getElementById("nextSec").textContent = Math.max(0, sec);
+        document.getElementById("nextSec").textContent = String(Math.max(0, sec));
         fillEl.style.width = `${Math.max(0, (sec / 11) * 100)}%`;
         if (sec <= 0) {
           clearInterval(t);
@@ -684,6 +804,7 @@
     }
 
     updateStats();
+    startBuyTimer();
   </script>
 </body>
 </html>
