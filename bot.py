@@ -4,6 +4,9 @@ import os
 import re
 import sqlite3
 import threading
+import urllib.error
+import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse, urlunparse
 
@@ -39,6 +42,9 @@ TELEGRAM_PHONE = os.environ.get("TELEGRAM_PHONE", "").strip()
 ONE_LINE_IMAGE_URL = os.environ.get("ONE_LINE_IMAGE_URL", "").strip()
 FULL_HOUSE_IMAGE_URL = os.environ.get("FULL_HOUSE_IMAGE_URL", "").strip()
 PORT = int(os.environ.get("PORT", "10000"))
+
+CHAPA_SECRET_KEY = os.environ.get("CHAPA_SECRET_KEY", "").strip()
+CHAPA_CALLBACK_URL = os.environ.get("CHAPA_CALLBACK_URL", "").strip()
 
 
 def parse_int_env(name: str, default: int = 0) -> int:
@@ -81,6 +87,7 @@ def normalize_mini_app_url(url: str) -> str:
 OWNER_ID = parse_int_env("OWNER_ID", 0)
 ADMIN_IDS = parse_admin_ids(OWNER_ID)
 MINI_APP_URL = normalize_mini_app_url(RAW_MINI_APP_URL)
+CHAPA_RETURN_URL = os.environ.get("CHAPA_RETURN_URL", MINI_APP_URL).strip()
 
 if not ADMIN_IDS:
     logger.warning("OWNER_ID / ADMIN_IDS is empty; admin alerts will not be delivered.")
@@ -143,6 +150,19 @@ cur.execute(
         status TEXT NOT NULL DEFAULT 'locked',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY (room, card)
+    )
+    """
+)
+cur.execute(
+    """
+    CREATE TABLE IF NOT EXISTS chapa_payments (
+        tx_ref TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        amount INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        checkout_url TEXT DEFAULT '',
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        verified_at TIMESTAMP
     )
     """
 )
@@ -424,6 +444,113 @@ def list_locked_cards(room: int) -> list[dict]:
         return [{"card": int(r[0]), "user_id": int(r[1]), "status": str(r[2])} for r in rows]
 
 
+def save_chapa_payment(tx_ref: str, user_id: int, amount: int, checkout_url: str) -> None:
+    with db_lock:
+        cur.execute(
+            """
+            INSERT OR REPLACE INTO chapa_payments (tx_ref, user_id, amount, status, checkout_url)
+            VALUES (?, ?, ?, 'pending', ?)
+            """,
+            (tx_ref, int(user_id), int(amount), checkout_url),
+        )
+        conn.commit()
+
+
+def get_chapa_payment(tx_ref: str) -> tuple[int, int, str] | None:
+    with db_lock:
+        cur.execute(
+            "SELECT user_id, amount, status FROM chapa_payments WHERE tx_ref = ?",
+            (tx_ref,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+        return int(row[0]), int(row[1]), str(row[2])
+
+
+def mark_chapa_payment_success(tx_ref: str) -> bool:
+    with db_lock:
+        cur.execute("SELECT status FROM chapa_payments WHERE tx_ref = ?", (tx_ref,))
+        row = cur.fetchone()
+        if not row or str(row[0]) == "success":
+            return False
+        cur.execute(
+            """
+            UPDATE chapa_payments
+            SET status = 'success', verified_at = CURRENT_TIMESTAMP
+            WHERE tx_ref = ?
+            """,
+            (tx_ref,),
+        )
+        conn.commit()
+        return True
+
+
+def chapa_initialize_payment(
+    user_id: int, amount: int, tx_ref: str, phone: str = ""
+) -> tuple[bool, str]:
+    if not CHAPA_SECRET_KEY:
+        return False, "CHAPA_SECRET_KEY በRender Environment Variables ላይ አልተዋቀረም።"
+
+    payload: dict = {
+        "amount": str(int(amount)),
+        "currency": "ETB",
+        "tx_ref": tx_ref,
+        "email": f"user{user_id}@fastbingo.local",
+        "first_name": "FastBingo",
+        "last_name": str(user_id),
+        "return_url": CHAPA_RETURN_URL,
+        "customization": {
+            "title": "Fast Bingo",
+            "description": f"Deposit {amount} ETB",
+        },
+    }
+    if phone:
+        payload["phone_number"] = phone
+    if CHAPA_CALLBACK_URL:
+        payload["callback_url"] = CHAPA_CALLBACK_URL
+
+    req = urllib.request.Request(
+        "https://api.chapa.co/v1/transaction/initialize",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {CHAPA_SECRET_KEY}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        checkout_url = ((data.get("data") or {}).get("checkout_url") or "").strip()
+        if data.get("status") == "success" and checkout_url:
+            return True, checkout_url
+        return False, str(data.get("message") or "Chapa checkout ሊንክ መፍጠር አልተቻለም።")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        return False, f"Chapa HTTP {exc.code}: {body[:200]}"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def chapa_verify_payment(tx_ref: str) -> tuple[bool, dict]:
+    if not CHAPA_SECRET_KEY:
+        return False, {"error": "missing_key"}
+    req = urllib.request.Request(
+        f"https://api.chapa.co/v1/transaction/verify/{tx_ref}",
+        headers={"Authorization": f"Bearer {CHAPA_SECRET_KEY}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tx_data = data.get("data") or {}
+        ok = data.get("status") == "success" and tx_data.get("status") == "success"
+        return ok, tx_data
+    except Exception as exc:
+        return False, {"error": str(exc)}
+
+
 def build_approval_message(amount: int, new_bal: int) -> str:
     if amount == 10:
         room_hint = "ከታች ካለው ሜኑ **Play በ 10 ብር**ን ብቻ መርጠው ይጫወቱ።"
@@ -495,6 +622,87 @@ async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_mar
             )
         except Exception as exc:
             logger.warning("Failed to notify admin %s: %s", admin_id, exc)
+
+
+async def start_chapa_checkout(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    amount: int,
+    phone: str = "",
+) -> None:
+    if not update.message or not update.effective_user:
+        return
+    user_id = update.effective_user.id
+    tx_ref = f"FB-{user_id}-{uuid.uuid4().hex[:10].upper()}"
+    ok, result = chapa_initialize_payment(user_id, amount, tx_ref, phone=phone)
+    if not ok:
+        await update.message.reply_text(
+            f"Chapa ክፍያ ሊንክ መፍጠር አልተቻለም:\n`{result}`",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+        return
+
+    save_chapa_payment(tx_ref, user_id, amount, result)
+    tx_id = log_tx(user_id, "deposit", amount, "chapa_pending", f"tx_ref={tx_ref}")
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("💳 በChapa ክፈል", url=result)],
+            [InlineKeyboardButton("🔄 ክፍያ አረጋግጥ", callback_data=f"chapa_chk:{tx_ref}")],
+        ]
+    )
+    await update.message.reply_text(
+        f"የ **{amount} ብር** Chapa ክፍያ ሊንክ ተዘጋጅቷል (#{tx_id})።\n"
+        f"• Ref: `{tx_ref}`\n"
+        f"ከከፈሉ በኋላ **🔄 ክፍያ አረጋግጥ** ወይም `/verify {tx_ref}` ይጠቀሙ።",
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
+
+
+async def verify_and_credit_chapa(
+    context: ContextTypes.DEFAULT_TYPE,
+    tx_ref: str,
+    requester_id: int,
+) -> tuple[bool, str]:
+    record = get_chapa_payment(tx_ref)
+    if not record:
+        return False, f"Ref `{tx_ref}` በመዝገብ አልተገኘም።"
+    user_id, amount, status = record
+    if not is_admin(requester_id) and requester_id != user_id:
+        return False, "ይህን Ref የማረጋገጥ ፈቃድ የለዎትም።"
+    if status == "success":
+        bal = get_balance(user_id)
+        return True, f"Ref `{tx_ref}` ቀደም ብሎ ተረጋግጧል። ባላንስ: **{bal} ብር**"
+
+    ok, tx_data = chapa_verify_payment(tx_ref)
+    if not ok:
+        reason = tx_data.get("error") or tx_data.get("status") or "pending"
+        return False, f"ክፍያው አልተረጋገጠም (`{reason}`)።"
+
+    paid_amount = parse_positive_amount(str(tx_data.get("amount", amount))) or amount
+    tx_id = log_tx(user_id, "deposit", paid_amount, "chapa_verified", f"tx_ref={tx_ref}")
+    if not claim_ref_unique(tx_ref, user_id, paid_amount, tx_id, payer_id="CHAPA"):
+        return False, f"Ref `{tx_ref}` ቀደም ብሎ ጥቅም ላይ ውሏል።"
+
+    mark_chapa_payment_success(tx_ref)
+    new_bal = add_deposit_balance(user_id, paid_amount)
+    msg = build_approval_message(paid_amount, new_bal)
+    try:
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=msg,
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+    except Exception as exc:
+        logger.warning("Failed to notify user %s after chapa verify: %s", user_id, exc)
+
+    await notify_admins(
+        context,
+        f"Chapa Verified: User `{user_id}` +{paid_amount} ብር (Ref: `{tx_ref}`) -> Bal: **{new_bal} ብር**",
+    )
+    return True, msg
 
 
 async def send_deposit_request(
@@ -612,6 +820,42 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def chapa_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    clear_user_flows(context)
+    if not context.args:
+        await update.message.reply_text(
+            "አጠቃቀም: `/chapa 50` (ወይም `/chapa 50 0912345678`)",
+            parse_mode="Markdown",
+        )
+        return
+    amount = parse_positive_amount(context.args[0])
+    if amount is None:
+        await update.message.reply_text("ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `/chapa 50`)።")
+        return
+    phone = normalize_phone(context.args[1]) if len(context.args) > 1 else ""
+    await start_chapa_checkout(update, context, amount, phone=phone or "")
+
+
+async def verify_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or not update.effective_user:
+        return
+    if not context.args:
+        await update.message.reply_text("አጠቃቀም: `/verify FB-...`", parse_mode="Markdown")
+        return
+    tx_ref = normalize_ref_code(context.args[0])
+    if not tx_ref:
+        await update.message.reply_text("ትክክለኛ የChapa Ref ያስገቡ።")
+        return
+    ok, msg = await verify_and_credit_chapa(context, tx_ref, update.effective_user.id)
+    await update.message.reply_text(
+        msg,
+        parse_mode="Markdown",
+        reply_markup=build_main_menu(update.effective_user.id) if ok else None,
+    )
+
+
 async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not update.message or not update.effective_user:
         return
@@ -619,7 +863,7 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not context.args:
         context.user_data["awaiting_deposit_amount"] = True
         await update.message.reply_text(
-            "መጠን፣ Ref ኮድ እና የቴሌብር ID/ስልክ ያስገቡ (ለምሳሌ `50 FT123456 0912345678`)።",
+            "ለራስ-ሰር Chapa ክፍያ መጠን ያስገቡ (ለምሳሌ `50`) ወይም Telebirr Ref (`50 FT123456 0912345678`)።",
             parse_mode="Markdown",
         )
         return
@@ -630,6 +874,10 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             "እባክዎ ትክክለኛ መጠን፣ Ref እና Telebirr ID/ስልክ ያስገቡ (ለምሳሌ `50 FT123456 0912345678`)።",
             parse_mode="Markdown",
         )
+        return
+
+    if ref_code is None and payer_id is None and CHAPA_SECRET_KEY:
+        await start_chapa_checkout(update, context, amount)
         return
 
     await send_deposit_request(
@@ -666,11 +914,16 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         clear_user_flows(context)
         context.user_data["awaiting_deposit_amount"] = True
         phone_text = f"`{TELEGRAM_PHONE}`" if TELEGRAM_PHONE else "ከባለቤቱ ያረጋግጡ"
+        chapa_line = (
+            "• **በChapa (ራስ-ሰር):** የብር መጠን ብቻ ይጻፉ (ለምሳሌ `50`)።\n"
+            if CHAPA_SECRET_KEY
+            else ""
+        )
         await update.message.reply_text(
-            f"Telebirr Deposit\n"
-            f"1. በቴሌብር ወደ {phone_text} (**{TELEGRAM_NAME}**) ይላኩ።\n"
-            f"2. **መጠን + Ref ኮድ + የቴሌብር ID/ስልክ** በአንድ መስመር ይጻፉ\n"
-            f"   (ለምሳሌ `50 FT123456 0912345678` ወይም `/deposit 50 FT123456 0912345678`)።\n"
+            f"Deposit\n"
+            f"{chapa_line}"
+            f"• **በTelebirr:** ወደ {phone_text} (**{TELEGRAM_NAME}**) ይላኩና "
+            f"**መጠን + Ref + ID/ስልክ** ይጻፉ (ለምሳሌ `50 FT123456 0912345678`)።\n"
             f"• IDዎ: `{user_id}`",
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
@@ -747,11 +1000,14 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         amount, ref_code, payer_id = parse_deposit_inputs(raw_text)
         if amount is None:
             await update.message.reply_text(
-                "እባክዎ መጠን፣ Ref እና የቴሌብር ID/ስልክ ያስገቡ (ለምሳሌ `50 FT123456 0912345678`)።",
+                "እባክዎ መጠን (ለምሳሌ `50`) ወይም Ref እና የቴሌብር ID/ስልክ ያስገቡ።",
                 parse_mode="Markdown",
             )
             return
         clear_user_flows(context)
+        if ref_code is None and payer_id is None and CHAPA_SECRET_KEY:
+            await start_chapa_checkout(update, context, amount)
+            return
         await send_deposit_request(
             update, context, amount, ref_code, payer_id, f"raw={raw_text}"
         )
@@ -761,6 +1017,17 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     query = update.callback_query
     if not query or not query.from_user or not query.data:
         return
+
+    if query.data.startswith("chapa_chk:"):
+        tx_ref = query.data.split(":", 1)[1].strip()
+        await query.answer("በChapa በማረጋገጥ ላይ...")
+        ok, msg = await verify_and_credit_chapa(context, tx_ref, query.from_user.id)
+        if ok:
+            await query.edit_message_text(f"✅ ተረጋግጧል! Ref: `{tx_ref}`", parse_mode="Markdown")
+        else:
+            await query.message.reply_text(msg, parse_mode="Markdown")
+        return
+
     if not is_admin(query.from_user.id):
         await query.answer("የአድሚን ፈቃድ የለዎትም።", show_alert=True)
         return
@@ -1170,6 +1437,8 @@ def main() -> None:
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("chapa", chapa_cmd))
+    app.add_handler(CommandHandler("verify", verify_cmd))
     app.add_handler(CommandHandler("deposit", deposit_cmd))
     app.add_handler(CommandHandler("approve", approve))
     app.add_handler(CommandHandler("approve_withdraw", approve_withdraw))
