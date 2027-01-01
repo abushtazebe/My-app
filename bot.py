@@ -119,6 +119,23 @@ cur.execute(
 )
 cur.execute(
     """
+    CREATE TABLE IF NOT EXISTS used_refs (
+        ref_code TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        payer_id TEXT DEFAULT '',
+        amount INTEGER NOT NULL,
+        tx_id INTEGER NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+    """
+)
+try:
+    cur.execute("ALTER TABLE used_refs ADD COLUMN payer_id TEXT DEFAULT ''")
+except sqlite3.OperationalError:
+    pass
+
+cur.execute(
+    """
     CREATE TABLE IF NOT EXISTS locked_cards (
         room INTEGER NOT NULL,
         card INTEGER NOT NULL,
@@ -160,6 +177,74 @@ def normalize_phone(text: str) -> str | None:
     return None
 
 
+def normalize_ref_code(raw: str) -> str | None:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "", (raw or "").strip().upper())
+    return cleaned if len(cleaned) >= 4 else None
+
+
+def normalize_payer_id(raw: str) -> str | None:
+    phone = normalize_phone(raw)
+    if phone:
+        return phone
+    cleaned = re.sub(r"[^A-Za-z0-9_* -]", "", (raw or "").strip().upper()).strip()
+    if len(cleaned) >= 3 and re.search(r"[A-Za-z0-9]", cleaned):
+        return cleaned
+    return None
+
+
+def parse_deposit_inputs(raw_text: str) -> tuple[int | None, str | None, str | None]:
+    tokens = [t.strip() for t in (raw_text or "").split() if t.strip()]
+    if not tokens:
+        return None, None, None
+
+    amount = parse_positive_amount(tokens[0])
+    if amount is None:
+        return None, None, None
+
+    ref_code: str | None = None
+    payer_id: str | None = None
+
+    for tok in tokens[1:]:
+        phone = normalize_phone(tok)
+        if phone and payer_id is None:
+            payer_id = phone
+            continue
+        candidate_ref = normalize_ref_code(tok)
+        if candidate_ref and ref_code is None:
+            ref_code = candidate_ref
+            continue
+        candidate_id = normalize_payer_id(tok)
+        if candidate_id and payer_id is None:
+            payer_id = candidate_id
+
+    return amount, ref_code, payer_id
+
+
+def is_ref_used(ref_code: str) -> bool:
+    with db_lock:
+        cur.execute("SELECT 1 FROM used_refs WHERE ref_code = ?", (ref_code,))
+        return cur.fetchone() is not None
+
+
+def claim_ref_unique(
+    ref_code: str, user_id: int, amount: int, tx_id: int, payer_id: str = ""
+) -> bool:
+    with db_lock:
+        try:
+            cur.execute(
+                """
+                INSERT INTO used_refs (ref_code, user_id, payer_id, amount, tx_id)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (ref_code, int(user_id), str(payer_id or ""), int(amount), int(tx_id)),
+            )
+            conn.commit()
+            return True
+        except sqlite3.IntegrityError:
+            conn.rollback()
+            return False
+
+
 def clear_user_flows(context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("awaiting_deposit_amount", None)
     context.user_data.pop("awaiting_withdraw_phone", None)
@@ -177,11 +262,21 @@ def log_tx(user_id: int, tx_type: str, amount: int, status: str, note: str = "")
         return int(cur.lastrowid)
 
 
-def get_tx_status(tx_id: int) -> str | None:
+def get_tx_row(tx_id: int) -> tuple[int, int, str, str] | None:
     with db_lock:
-        cur.execute("SELECT status FROM transactions WHERE id = ?", (tx_id,))
+        cur.execute(
+            "SELECT user_id, amount, status, note FROM transactions WHERE id = ?",
+            (tx_id,),
+        )
         row = cur.fetchone()
-        return str(row[0]) if row else None
+        if not row:
+            return None
+        return int(row[0]), int(row[1]), str(row[2]), str(row[3] or "")
+
+
+def extract_payer_id_from_note(note: str) -> str:
+    match = re.search(r"payer=([^|]+)", note or "")
+    return match.group(1).strip() if match else "NONE"
 
 
 def update_tx_status(tx_id: int, status: str, note_append: str = "") -> None:
@@ -403,36 +498,60 @@ async def notify_admins(context: ContextTypes.DEFAULT_TYPE, text: str, reply_mar
 
 
 async def send_deposit_request(
-    update: Update, context: ContextTypes.DEFAULT_TYPE, amount: int, note: str
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    amount: int,
+    ref_code: str | None,
+    payer_id: str | None,
+    raw_note: str,
 ) -> None:
     if not update.message or not update.effective_user:
         return
     user = update.effective_user
     full_name = user.full_name or "ተጫዋች"
+
+    if ref_code and is_ref_used(ref_code):
+        await update.message.reply_text(
+            f"የTelebirr Ref ኮድ `{ref_code}` ቀደም ብሎ ጥቅም ላይ ውሏል። እንደገና ማስገባት አይቻልም።",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user.id),
+        )
+        return
+
+    payer_tag = payer_id or "NONE"
+    note_parts = [raw_note]
+    if ref_code:
+        note_parts.append(f"ref={ref_code}")
+    note_parts.append(f"payer={payer_tag}")
+    note = " | ".join(p for p in note_parts if p)
     tx_id = log_tx(user.id, "deposit", amount, "pending", note)
 
     await update.message.reply_text(
         f"የ **{amount} ብር** Telebirr Deposit ጥያቄዎ (#{tx_id}) ተልኳል።\n"
-        f"ባለቤቱ ሲያረጋግጥ ባላንስዎ በራስ-ሰር ይዘምናል።",
+        f"• Ref: `{ref_code or 'አልተገባም'}`\n"
+        f"• Telebirr ID/ስልክ: `{payer_tag}`\n"
+        f"ባለቤቱ በቴሌብር ID ፍለጋ አረጋግጦ ሲያጸድቅ ባላንስዎ ይዘምናል።",
         parse_mode="Markdown",
         reply_markup=build_main_menu(user.id),
     )
 
+    ref_tag = ref_code or "NONE"
     keyboard = InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"dep_ok:{tx_id}:{user.id}:{amount}"),
-                InlineKeyboardButton("❌ አትቀበል", callback_data=f"dep_no:{tx_id}:{user.id}:{amount}"),
+                InlineKeyboardButton("✅ አጽድቅ", callback_data=f"dep_ok:{tx_id}:{ref_tag}"),
+                InlineKeyboardButton("❌ አትቀበል", callback_data=f"dep_no:{tx_id}:{ref_tag}"),
             ]
         ]
     )
     msg = (
         f"አዲስ Telebirr Deposit ጥያቄ (#{tx_id})\n"
-        f"• ስም: {full_name}\n"
-        f"• ID: `{user.id}`\n"
+        f"• Telebirr Search ID/ስልክ: `{payer_tag}`\n"
+        f"• Ref ኮድ: `{ref_tag}`\n"
         f"• መጠን: **{amount} ብር**\n"
-        f"• ማስታወሻ: `{note}`\n\n"
-        f"ወይም በትዕዛዝ: `/approve {user.id} {amount}`"
+        f"• ስም: {full_name}\n"
+        f"• Telegram ID: `{user.id}`\n\n"
+        f"በቴሌብር Search ውስጥ `{payer_tag}`ን አስገብተው ያረጋግጡ።"
     )
     await notify_admins(context, msg, reply_markup=keyboard)
 
@@ -500,17 +619,22 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not context.args:
         context.user_data["awaiting_deposit_amount"] = True
         await update.message.reply_text(
-            "የላኩትን የብር መጠን በቁጥር ብቻ ይጻፉ (ለምሳሌ `10` ወይም `50`)።",
+            "መጠን፣ Ref ኮድ እና የቴሌብር ID/ስልክ ያስገቡ (ለምሳሌ `50 FT123456 0912345678`)።",
             parse_mode="Markdown",
         )
         return
-    amount = parse_positive_amount(context.args[0])
+    raw_input = " ".join(context.args)
+    amount, ref_code, payer_id = parse_deposit_inputs(raw_input)
     if amount is None:
-        await update.message.reply_text("እባክዎ ትክክለኛ የብር መጠን ያስገቡ (ለምሳሌ `10` ወይም `50`)።")
+        await update.message.reply_text(
+            "እባክዎ ትክክለኛ መጠን፣ Ref እና Telebirr ID/ስልክ ያስገቡ (ለምሳሌ `50 FT123456 0912345678`)።",
+            parse_mode="Markdown",
+        )
         return
 
-    note = " ".join(context.args[1:]).strip() if len(context.args) > 1 else "Telebirr ቀጥታ"
-    await send_deposit_request(update, context, amount, note)
+    await send_deposit_request(
+        update, context, amount, ref_code, payer_id, f"cmd={raw_input}"
+    )
 
 
 async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -545,7 +669,8 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(
             f"Telebirr Deposit\n"
             f"1. በቴሌብር ወደ {phone_text} (**{TELEGRAM_NAME}**) ይላኩ።\n"
-            f"2. የላኩትን የብር መጠን በቁጥር ብቻ ይጻፉ (ለምሳሌ `10` ወይም `50`) ወይም `/deposit 50` ይላኩ።\n"
+            f"2. **መጠን + Ref ኮድ + የቴሌብር ID/ስልክ** በአንድ መስመር ይጻፉ\n"
+            f"   (ለምሳሌ `50 FT123456 0912345678` ወይም `/deposit 50 FT123456 0912345678`)።\n"
             f"• IDዎ: `{user_id}`",
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
@@ -619,14 +744,17 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         clear_user_flows(context)
         await submit_withdraw_request(update, context, phone, amount)
     elif context.user_data.get("awaiting_deposit_amount"):
-        amount = parse_positive_amount(raw_text)
+        amount, ref_code, payer_id = parse_deposit_inputs(raw_text)
         if amount is None:
             await update.message.reply_text(
-                "እባክዎ የላኩትን የብር መጠን በቁጥር ብቻ ያስገቡ (ለምሳሌ `10` ወይም `50`)።"
+                "እባክዎ መጠን፣ Ref እና የቴሌብር ID/ስልክ ያስገቡ (ለምሳሌ `50 FT123456 0912345678`)።",
+                parse_mode="Markdown",
             )
             return
         clear_user_flows(context)
-        await send_deposit_request(update, context, amount, f"raw={raw_text}")
+        await send_deposit_request(
+            update, context, amount, ref_code, payer_id, f"raw={raw_text}"
+        )
 
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -639,19 +767,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
     await query.answer()
     parts = query.data.split(":")
-    if len(parts) != 4:
+    if len(parts) != 3:
         return
-    action, tx_str, uid_str, amt_str = parts
+    action, tx_str, ref_tag = parts
     try:
         tx_id = int(tx_str)
-        target_id = int(uid_str)
-        amount = int(amt_str)
     except ValueError:
         return
 
+    tx_row = get_tx_row(tx_id)
+    if not tx_row:
+        return
+    target_id, amount, current_status, note = tx_row
+    payer_tag = extract_payer_id_from_note(note)
     approver_id = query.from_user.id
-    current_status = get_tx_status(tx_id)
-    if current_status and current_status != "pending":
+
+    if current_status != "pending":
         await query.edit_message_text(
             f"ይህ ጥያቄ (#{tx_id}) ቀደም ብሎ `{current_status}` ሆኗል።",
             parse_mode="Markdown",
@@ -659,10 +790,26 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     if action == "dep_ok":
+        if ref_tag != "NONE":
+            claimed = claim_ref_unique(
+                ref_tag,
+                target_id,
+                amount,
+                tx_id,
+                payer_id="" if payer_tag == "NONE" else payer_tag,
+            )
+            if not claimed:
+                update_tx_status(tx_id, "duplicate_ref", f"admin={approver_id}")
+                await query.edit_message_text(
+                    f"ተከልክሏል! Ref `{ref_tag}` ቀደም ብሎ ጥቅም ላይ ውሏል (#{tx_id})።",
+                    parse_mode="Markdown",
+                )
+                return
+
         new_bal = add_deposit_balance(target_id, amount)
         update_tx_status(tx_id, "approved", f"admin={approver_id}")
         await query.edit_message_text(
-            f"ጸድቋል (#{tx_id}, በ `{approver_id}`)! User `{target_id}` +{amount} ብር → ባላንስ **{new_bal} ብር**",
+            f"ጸድቋል (#{tx_id}, ref=`{ref_tag}`, ID=`{payer_tag}`, በ `{approver_id}`)! User `{target_id}` +{amount} ብር → ባላንስ **{new_bal} ብር**",
             parse_mode="Markdown",
         )
         await context.bot.send_message(
@@ -674,12 +821,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     elif action == "dep_no":
         update_tx_status(tx_id, "rejected", f"admin={approver_id}")
         await query.edit_message_text(
-            f"ተቀባይነት አላገኘም (#{tx_id}, በ `{approver_id}`) — User `{target_id}`, {amount} ብር",
+            f"ተቀባይነት አላገኘም (#{tx_id}, ID=`{payer_tag}`, በ `{approver_id}`) — User `{target_id}`, {amount} ብር",
             parse_mode="Markdown",
         )
         await context.bot.send_message(
             chat_id=target_id,
-            text="ክፍያው አልተረጋገጠም። እባክዎ የቴሌብር መልዕክትዎን ያረጋግጡ።",
+            text="ክፍያው አልተረጋገጠም። እባክዎ የቴሌብር ID እና መልዕክትዎን ያረጋግጡ።",
             reply_markup=build_main_menu(target_id),
         )
 
@@ -692,8 +839,26 @@ async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         amount = int(context.args[1])
         if amount <= 0:
             raise ValueError()
+        ref_code = normalize_ref_code(context.args[2]) if len(context.args) > 2 else None
+        payer_id = normalize_payer_id(context.args[3]) if len(context.args) > 3 else None
+        tx_id = log_tx(
+            target_id,
+            "deposit",
+            amount,
+            "pending",
+            f"cmd_admin={update.effective_user.id} | payer={payer_id or 'NONE'}",
+        )
+        if ref_code and not claim_ref_unique(
+            ref_code, target_id, amount, tx_id, payer_id=payer_id or ""
+        ):
+            update_tx_status(tx_id, "duplicate_ref", f"cmd_admin={update.effective_user.id}")
+            await update.message.reply_text(
+                f"Ref `{ref_code}` ቀደም ብሎ ጥቅም ላይ ውሏል።",
+                parse_mode="Markdown",
+            )
+            return
         new_bal = add_deposit_balance(target_id, amount)
-        tx_id = log_tx(target_id, "deposit", amount, "approved", f"cmd_admin={update.effective_user.id}")
+        update_tx_status(tx_id, "approved", f"cmd_admin={update.effective_user.id}")
         await update.message.reply_text(
             f"ተጸድቋል (#{tx_id})! User `{target_id}` አዲስ ባላንስ: **{new_bal} ብር**",
             parse_mode="Markdown",
@@ -706,7 +871,7 @@ async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
     except Exception:
         await update.message.reply_text(
-            "አጠቃቀም: `/approve USER_ID AMOUNT`", parse_mode="Markdown"
+            "አጠቃቀም: `/approve USER_ID AMOUNT [REF] [PAYER_ID]`", parse_mode="Markdown"
         )
 
 
@@ -718,7 +883,9 @@ async def approve_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         amount = int(context.args[1])
         if amount <= 0:
             raise ValueError()
-        log_tx(target_id, "withdraw", amount, "approved", f"cmd_admin={update.effective_user.id}")
+        log_tx(
+            target_id, "withdraw", amount, "approved", f"cmd_admin={update.effective_user.id}"
+        )
         await update.message.reply_text(
             f"Withdraw ተጸድቋል! User `{target_id}` — **{amount} ብር** ተልኳል።",
             parse_mode="Markdown",
@@ -744,7 +911,13 @@ async def reject_withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         if amount <= 0:
             raise ValueError()
         new_bal = add_deposit_balance(target_id, amount)
-        log_tx(target_id, "withdraw", amount, "rejected_refunded", f"cmd_admin={update.effective_user.id}")
+        log_tx(
+            target_id,
+            "withdraw",
+            amount,
+            "rejected_refunded",
+            f"cmd_admin={update.effective_user.id}",
+        )
         await update.message.reply_text(
             f"Withdraw ተመልሷል! User `{target_id}` **{amount} ብር** ተመልሶለታል (ባላንስ: **{new_bal} ብር**)",
             parse_mode="Markdown",
@@ -945,13 +1118,23 @@ class HealthHandler(BaseHTTPRequestHandler):
 
             ok, current_bal = deduct_balance(user_id, room)
             if not ok:
-                self._send_json(409, {"ok": False, "error": "insufficient_balance", "balance": current_bal})
+                self._send_json(
+                    409,
+                    {
+                        "ok": False,
+                        "error": "insufficient_balance",
+                        "balance": current_bal,
+                    },
+                )
                 return
 
             locked, owner_uid = lock_card(room, card, user_id)
             if not locked:
                 add_deposit_balance(user_id, room)
-                self._send_json(409, {"ok": False, "error": "card_locked", "owner_user_id": owner_uid})
+                self._send_json(
+                    409,
+                    {"ok": False, "error": "card_locked", "owner_user_id": owner_uid},
+                )
                 return
 
             owner_cut = int(round(room * 0.2))
