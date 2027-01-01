@@ -83,7 +83,7 @@ ADMIN_IDS = parse_admin_ids(OWNER_ID)
 MINI_APP_URL = normalize_mini_app_url(RAW_MINI_APP_URL)
 
 if not ADMIN_IDS:
-    logger.warning("OWNER_ID / ADMIN_IDS is empty; deposit alerts will not reach an admin.")
+    logger.warning("OWNER_ID / ADMIN_IDS is empty; admin alerts will not be delivered.")
 
 db_lock = threading.Lock()
 conn = sqlite3.connect("fast_bingo.db", check_same_thread=False)
@@ -198,15 +198,6 @@ def get_balance(user_id: int) -> int:
         cur.execute("SELECT balance FROM users WHERE user_id = ?", (user_id,))
         row = cur.fetchone()
         return int(row[0]) if row else 0
-
-
-def set_balance(user_id: int, new_bal: int) -> int:
-    ensure_user(user_id)
-    safe_bal = max(0, int(new_bal))
-    with db_lock:
-        cur.execute("UPDATE users SET balance = ? WHERE user_id = ?", (safe_bal, user_id))
-        conn.commit()
-    return safe_bal
 
 
 def add_deposit_balance(user_id: int, amount: int) -> int:
@@ -326,7 +317,7 @@ def build_approval_message(amount: int, new_bal: int) -> str:
     elif amount == 50:
         room_hint = "ከታች ካለው ሜኑ **Super Fast Bingo በ 50 ብር**ን ብቻ መርጠው ይጫወቱ።"
     elif amount < 50:
-        room_hint = "ከታች ካለው ሜኑ **Play በ 10 ብር**ን ይጠቀሙ (ለ50 ብር ጨዋታ ተጨማሪ ባላንስ ያስፈልጋል)።"
+        room_hint = "ከታች ካለው ሜኑ **Play በ 10 ብር**ን ይጠቀሙ።"
     else:
         room_hint = "ከታች ካለው ሜኑ **Super Fast Bingo በ 50 ብር** ወይም **Play በ 10 ብር** መምረጥ ይችላሉ።"
 
@@ -447,7 +438,7 @@ async def deposit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not context.args:
         context.user_data["awaiting_deposit_amount"] = True
         await update.message.reply_text(
-            "የላኩትን የብር መጠን ብቻ ይጻፉ (ለምሳሌ `10` ወይም `50`)።",
+            "የላኩትን የብር መጠን በቁጥር ብቻ ይጻፉ (ለምሳሌ `10` ወይም `50`)።",
             parse_mode="Markdown",
         )
         return
@@ -501,7 +492,7 @@ async def menu_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         context.user_data.pop("awaiting_deposit_amount", None)
         await update.message.reply_text(
             f"Withdraw\n"
-            f"በሚኒ አፑ ውስጥ ያለውን **Withdraw ጠይቅ** ይጠቀሙ ወይም የቴሌብር ስልክዎን ለ **{TELEGRAM_NAME}** ያስገቡ።",
+            f"በሚኒ አፑ ውስጥ ያለውን **Withdraw** ይጠቀሙ ወይም የቴሌብር ስልክዎን ለ **{TELEGRAM_NAME}** ያስገቡ።",
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
@@ -543,7 +534,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     if not query or not query.from_user or not query.data:
         return
     if not is_admin(query.from_user.id):
-        await query.answer("የአድሚን/ማናጀር ፈቃድ የለዎትም።", show_alert=True)
+        await query.answer("የአድሚን ፈቃድ የለዎትም።", show_alert=True)
         return
 
     await query.answer()
@@ -705,13 +696,44 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     msg_type = payload.get("type")
 
-    if msg_type in ("select_card", "lock_card", "confirm_card"):
+    if msg_type == "user_deposit_request":
+        amount = int(payload.get("amount", 0))
+        ref = str(payload.get("ref", "Telebirr ቀጥታ")).strip()
+        if amount <= 0:
+            return
+        tx_id = log_tx(user_id, "deposit", amount, "pending", f"webapp_ref={ref}")
+        await update.message.reply_text(
+            f"የ **{amount} ብር** Telebirr Deposit ጥያቄዎ (#{tx_id}) ተልኳል፤ ሲጸድቅ ባላንስዎ ይጨምራል።",
+            parse_mode="Markdown",
+            reply_markup=build_main_menu(user_id),
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("✅ አጽድቅ", callback_data=f"dep_ok:{tx_id}:{user_id}:{amount}"),
+                    InlineKeyboardButton("❌ አትቀበል", callback_data=f"dep_no:{tx_id}:{user_id}:{amount}"),
+                ]
+            ]
+        )
+        full_name = str(payload.get("name", update.effective_user.full_name or "ተጫዋች"))
+        await notify_admins(
+            context,
+            f"አዲስ Telebirr Deposit ጥያቄ (#{tx_id})\n"
+            f"• ስም: {full_name}\n"
+            f"• ID: `{user_id}`\n"
+            f"• መጠን: **{amount} ብር**\n"
+            f"• Ref: `{ref}`\n\n"
+            f"ወይም በትዕዛዝ: `/approve {user_id} {amount}`",
+            reply_markup=keyboard,
+        )
+
+    elif msg_type in ("select_card", "lock_card", "confirm_card"):
         room = int(payload.get("room", 10))
         card = int(payload.get("card", 0))
         ok, current_bal = deduct_balance(user_id, room)
         if not ok:
             await update.message.reply_text(
-                f"ባላንስ የለህም ባላንስ ያስገቡ (አሁን ያለዎት: {current_bal} ብር፣ {room} ብር ያስፈልጋል)።",
+                f"ባላንስ በቂ አይደለም (አሁን: {current_bal} ብር፣ {room} ብር ያስፈልጋል)።",
                 reply_markup=build_main_menu(user_id),
             )
             return
@@ -720,7 +742,7 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         if not locked:
             add_deposit_balance(user_id, room)
             await update.message.reply_text(
-                f"ቦርድ **#{card}** በሌላ ተጫዋች (`{owner_uid}`) ተቆልፏል። ሌላ ካርቴላ ይምረጡ።",
+                f"ቦርድ **#{card}** በሌላ ተጫዋች (`{owner_uid}`) ተቆልፏል።",
                 parse_mode="Markdown",
                 reply_markup=build_main_menu(user_id),
             )
@@ -732,8 +754,8 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         await update.message.reply_text(
             f"ቦርድ **#{card}** ተቆልፎ ተረጋግጧል (Room {room} ብር)።\n"
-            f"• ከባላንስዎ የተቀነሰ: **-{room} ብር**\n"
-            f"• ቀሪ ባላንስዎ: **{current_bal} ብር**",
+            f"• የተቀነሰ: **-{room} ብር**\n"
+            f"• ቀሪ ባላንስ: **{current_bal} ብር**",
             parse_mode="Markdown",
             reply_markup=build_main_menu(user_id),
         )
@@ -769,11 +791,11 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif msg_type == "user_withdraw_request":
         amount = int(payload.get("amount", 0))
         phone = str(payload.get("phone", "")).strip()
-        name = str(payload.get("name", "ተጫዋች"))
+        name = str(payload.get("name", update.effective_user.full_name or "ተጫዋች"))
         ok, rem_bal = deduct_balance(user_id, amount)
         if amount <= 0 or not ok:
             await update.message.reply_text(
-                "ባላንስ የለህም ባላንስ ያስገቡ።",
+                "ባላንስ በቂ አይደለም።",
                 reply_markup=build_main_menu(user_id),
             )
             return
@@ -786,7 +808,8 @@ async def webapp_data_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await notify_admins(
             context,
             f"አዲስ Withdraw ጥያቄ (#{tx_id})\n"
-            f"• ተጫዋች: {name} (`{user_id}`)\n"
+            f"• ስም: {name}\n"
+            f"• ID: `{user_id}`\n"
             f"• መጠን: **{amount} ብር**\n"
             f"• Telebirr: `{phone}`\n"
             f"• ቀሪ ባላንስ: **{rem_bal} ብር**\n\n"
