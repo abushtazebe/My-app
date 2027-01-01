@@ -14,6 +14,7 @@
       --gold: #f59e0b;
       --green: #22c55e;
       --red: #ef4444;
+      --blue: #2563eb;
       --b-col: #2563eb;
       --i-col: #dc2626;
       --n-col: #d97706;
@@ -99,6 +100,7 @@
     button:disabled { opacity: 0.6; cursor: not-allowed; }
     .btn-primary { background: var(--green); color: #052e16; }
     .btn-warn { background: var(--gold); color: #1f1300; }
+    .btn-blue { background: var(--blue); color: #ffffff; }
     .selected-info {
       margin-top: 8px;
       font-size: 12px;
@@ -135,6 +137,46 @@
       color: #ffffff;
       border: 2px solid #fca5a5;
       border-left: 7px solid #450a0a;
+    }
+
+    /* Deposit Panel */
+    .deposit-panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px;
+      margin-bottom: 12px;
+    }
+    .deposit-title {
+      font-size: 13px;
+      font-weight: 800;
+      margin-bottom: 8px;
+      color: #fde047;
+    }
+    .deposit-row {
+      display: grid;
+      grid-template-columns: 110px 1fr auto;
+      gap: 6px;
+      align-items: center;
+    }
+    .deposit-row input {
+      background: var(--surface);
+      color: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 10px;
+      font-size: 13px;
+      width: 100%;
+    }
+    .deposit-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: #cbd5e1;
+      flex-wrap: wrap;
     }
 
     /* Lobby */
@@ -374,6 +416,19 @@
     <div class="status-banner" id="statusBanner" aria-live="polite"></div>
   </div>
 
+  <div class="deposit-panel">
+    <div class="deposit-title">Deposit / ዋሌት መሙላት (Telebirr ብቻ)</div>
+    <div class="deposit-row">
+      <input id="depositAmount" type="number" min="10" step="1" value="50" />
+      <input id="depositRef" type="text" placeholder="Telebirr Ref / Transaction ኮድ" />
+      <button class="btn-blue" id="depositBtn" type="button">ላክ</button>
+    </div>
+    <div class="deposit-meta">
+      <span id="pendingDepositText">Pending: የለም</span>
+      <button class="btn-primary" id="approveDepositBtn" type="button" disabled>Admin: አጽድቅ</button>
+    </div>
+  </div>
+
   <section id="lobby">
     <div class="timer-bar">
       <div>የመምረጫ ጊዜ፦ <span id="buyTimer">30</span>s</div>
@@ -423,6 +478,7 @@
     const OWNER_RATIO = 0.2;
     const LOCK_TIMEOUT_MS = 8000;
     const BUY_SECONDS_DEFAULT = 30;
+    const PAYMENT_METHOD = "Telebirr";
 
     const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
     if (tg) {
@@ -485,6 +541,7 @@
     const selectedCards = [];
     const takenCards = new Map();
     let confirmedCardThisRound = null;
+    let pendingDeposit = null;
     let isLocking = false;
 
     const gridEl = document.getElementById("grid");
@@ -501,6 +558,8 @@
     const slot1El = document.getElementById("slot1");
     const slot2El = document.getElementById("slot2");
     const toastEl = document.getElementById("toast");
+    const pendingDepositTextEl = document.getElementById("pendingDepositText");
+    const approveDepositBtnEl = document.getElementById("approveDepositBtn");
 
     let toastTimer = null;
     function showToast(msg) {
@@ -546,6 +605,16 @@
         : "+ SLOT 2 EMPTY";
     }
 
+    function renderDepositState() {
+      if (pendingDeposit) {
+        pendingDepositTextEl.textContent = `Pending: ${PAYMENT_METHOD} ${pendingDeposit.amount} ብር (${pendingDeposit.ref})`;
+        approveDepositBtnEl.disabled = false;
+      } else {
+        pendingDepositTextEl.textContent = "Pending: የለም";
+        approveDepositBtnEl.disabled = true;
+      }
+    }
+
     function enforceBalanceLock() {
       const storedRaw = localStorage.getItem(balStorageKey);
       const storedNum = storedRaw !== null && Number.isFinite(Number(storedRaw)) ? Math.max(0, Number(storedRaw)) : currentBalance;
@@ -556,7 +625,7 @@
       confirmBtnEl.disabled = isLocking || !hasEnough || confirmedCardThisRound !== null;
 
       if (!hasEnough && confirmedCardThisRound === null) {
-        setBanner("err", `አልተረጋገጠም — ባላንስ በቂ አይደለም (${currentBalance.toFixed(2)} / ${stakeEtb} ብር)።`);
+        setBanner("err", `አልተረጋገጠም — ባላንስ በቂ አይደለም (${currentBalance.toFixed(2)} / ${stakeEtb} ብር)። Deposit ያድርጉ።`);
       }
     }
 
@@ -570,6 +639,7 @@
       balanceValueEl.textContent = currentBalance.toFixed(2);
       splitNoteEl.textContent = `ደራሽ (80%): ${prize} ብር | ባለቤት (20%): ${ownerCut} ብር`;
       renderSlots();
+      renderDepositState();
       enforceBalanceLock();
     }
 
@@ -623,6 +693,43 @@
 
       gridEl.appendChild(el);
     }
+
+    document.getElementById("depositBtn").addEventListener("click", () => {
+      const amount = Number(document.getElementById("depositAmount").value);
+      const refInput = document.getElementById("depositRef");
+      const ref = refInput.value.trim() || `TB-${Math.floor(100000 + Math.random() * 900000)}`;
+
+      if (!Number.isFinite(amount) || amount <= 0) {
+        setBanner("err", "አልተረጋገጠም — ትክክለኛ የDeposit መጠን ያስገቡ።");
+        return;
+      }
+
+      pendingDeposit = { method: PAYMENT_METHOD, amount, ref };
+      refInput.value = "";
+      setBanner("ok", `Deposit ተልኳል (${PAYMENT_METHOD} ${amount} ብር) — በመጠባበቅ ላይ (Pending)።`);
+      renderDepositState();
+
+      if (tg) {
+        tg.sendData(JSON.stringify({
+          type: "user_deposit_request",
+          game: "Fast Bingo",
+          method: PAYMENT_METHOD,
+          amount,
+          ref,
+          name: playerName,
+          player_id: playerId
+        }));
+      }
+    });
+
+    approveDepositBtnEl.addEventListener("click", () => {
+      if (!pendingDeposit) return;
+      const { method, amount } = pendingDeposit;
+      pendingDeposit = null;
+      syncBalanceStorage(currentBalance + amount);
+      setBanner("ok", `Admin አጽድቋል — +${amount} ብር በ${method} ወደ ዋሌት ገብቷል።`);
+      updateStats();
+    });
 
     async function lockCardOnServer(cardNum) {
       if (!apiBase || numericPlayerId <= 0) {
@@ -784,6 +891,7 @@
         tg.sendData(JSON.stringify({
           type: "user_withdraw_request",
           game: "Fast Bingo",
+          method: PAYMENT_METHOD,
           amount,
           name: playerName,
           player_id: playerId,
@@ -1049,6 +1157,7 @@
       }
     });
 
+    renderDepositState();
     updateStats();
     pollLockedCards();
     pollInterval = setInterval(pollLockedCards, 3000);
